@@ -46,17 +46,32 @@ namespace freeink {
 namespace {
 RefreshMode toInternal(FreeInkDisplay::RefreshMode m) {
   switch (m) {
-    case FreeInkDisplay::FULL_REFRESH: return RefreshMode::Full;
-    case FreeInkDisplay::HALF_REFRESH: return RefreshMode::Half;
-    case FreeInkDisplay::FAST_REFRESH: return RefreshMode::Fast;
-    case FreeInkDisplay::DARK_REDRIVE: return RefreshMode::DarkRedrive;
-    default: return RefreshMode::Fast;
+    case FreeInkDisplay::FULL_REFRESH:
+      return RefreshMode::Full;
+    case FreeInkDisplay::HALF_REFRESH:
+      return RefreshMode::Half;
+    case FreeInkDisplay::FAST_REFRESH:
+      return RefreshMode::Fast;
+    case FreeInkDisplay::DARK_REDRIVE:
+      return RefreshMode::DarkRedrive;
+    default:
+      return RefreshMode::Fast;
+  }
+}
+
+void syncWindowToActive(uint8_t* active, const uint8_t* current, uint16_t displayWidthBytes, uint16_t x, uint16_t y,
+                        uint16_t w, uint16_t h) {
+  const uint16_t windowWidthBytes = w / 8;
+  for (uint16_t row = y; row < y + h; row++) {
+    const uint32_t offset = static_cast<uint32_t>(row) * displayWidthBytes + x / 8;
+    memcpy(active + offset, current + offset, windowWidthBytes);
   }
 }
 }  // namespace
 
 FreeInkDisplay::FreeInkDisplay(int8_t sclk, int8_t mosi, int8_t cs, int8_t dc, int8_t rst, int8_t busy)
-    : _pins{sclk, mosi, cs, dc, rst, busy}, frameBuffer(nullptr)
+    : _pins{sclk, mosi, cs, dc, rst, busy},
+      frameBuffer(nullptr)
 #ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
       ,
       frameBufferActive(nullptr)
@@ -95,12 +110,14 @@ void FreeInkDisplay::selectDriver() {
 #if FREEINK_DRIVER_M5_OFFICIAL
       _driver = &m5OfficialDriver();  // M5 official M5GFX backend
 #else
-      _driver = &ed2208M5Driver();    // fast hand-rolled ED2208 backend
+      _driver = &ed2208M5Driver();  // fast hand-rolled ED2208 backend
 #endif
       break;
 #endif
 #if FREEINK_DRIVER_UC8253_X3
-    case PanelSel::X3: _driver = &uc8253X3Driver(); break;
+    case PanelSel::X3:
+      _driver = &uc8253X3Driver();
+      break;
 #endif
     case PanelSel::X4:
     default:
@@ -306,10 +323,10 @@ uint8_t* FreeInkDisplay::lendBuildStorage(uint32_t* sizeOut) {
   }
   syncPendingAsync();  // a refresh in flight was reading these bytes
   _buildLent = true;
-  frameBuffer = nullptr;   // rendering is unavailable while the bytes are lent
-  _shadowValid = false;    // controller baseline no longer matches
+  frameBuffer = nullptr;                          // rendering is unavailable while the bytes are lent
+  _shadowValid = false;                           // controller baseline no longer matches
   if (sizeOut != nullptr) *sizeOut = bufferSize;  // full alloc is usable as scratch
-  return frameBuffer0;     // the allocation itself is never freed, so it never moves
+  return frameBuffer0;                            // the allocation itself is never freed, so it never moves
 }
 
 void FreeInkDisplay::returnBuildStorage() {
@@ -543,8 +560,8 @@ void FreeInkDisplay::triggerDisplay(RefreshMode mode, bool turnOffScreen) {
   // into the inactive buffer while the just-displayed frame is preserved for the
   // X3 post-waveform DTM1 sync the driver stashed a pointer to.
   const RefreshMode effMode = resolveReleasedMode(mode);
-  const bool deferred = _driver->displayStart(_bus, frameBuffer, consumePrevFrameFor(effMode), toInternal(effMode),
-                                              turnOffScreen);
+  const bool deferred =
+      _driver->displayStart(_bus, frameBuffer, consumePrevFrameFor(effMode), toInternal(effMode), turnOffScreen);
   swapBuffers();
 #endif
   _refreshPending = deferred;
@@ -638,18 +655,7 @@ void FreeInkDisplay::displayWindowDarkRedrive(uint16_t x, uint16_t y, uint16_t w
       // falls back to a full-screen refresh, so the host baseline must follow it.
       memcpy(frameBufferActive, frameBuffer, bufferSize);
     } else {
-      const uint16_t firstByte = x / 8;
-      const uint16_t lastByte = (x + w - 1) / 8;
-      for (uint16_t row = y; row < y + h; row++) {
-        for (uint16_t byte = firstByte; byte <= lastByte; byte++) {
-          const uint16_t left = (byte == firstByte) ? x % 8 : 0;
-          const uint16_t right = (byte == lastByte) ? (x + w - 1) % 8 + 1 : 8;
-          const uint8_t mask = static_cast<uint8_t>((0xFF >> left) & (0xFF << (8 - right)));
-          const uint32_t offset = static_cast<uint32_t>(row) * displayWidthBytes + byte;
-          frameBufferActive[offset] =
-              static_cast<uint8_t>((frameBufferActive[offset] & ~mask) | (frameBuffer[offset] & mask));
-        }
-      }
+      syncWindowToActive(frameBufferActive, frameBuffer, displayWidthBytes, x, y, w, h);
     }
   }
 #endif
@@ -666,7 +672,19 @@ void FreeInkDisplay::displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t 
   _shadowValid = false;
 #else
   _driver->displayWindow(_bus, frameBuffer, frameBufferActive, x, y, w, h, turnOffScreen);
+  if (frameBufferActive != nullptr) {
+    if (_panelSel == PanelSel::X3) {
+      memcpy(frameBufferActive, frameBuffer, bufferSize);
+    } else if (_panelSel == PanelSel::X4 && w != 0 && h != 0 && x <= displayWidth - w && y <= displayHeight - h &&
+               x % 8 == 0 && w % 8 == 0) {
+      syncWindowToActive(frameBufferActive, frameBuffer, displayWidthBytes, x, y, w, h);
+    }
+  }
 #endif
+  if (_panelSel == PanelSel::X4 && w != 0 && h != 0 && x <= displayWidth - w && y <= displayHeight - h && x % 8 == 0 &&
+      w % 8 == 0) {
+    _redRamSynced = true;
+  }
 }
 
 void FreeInkDisplay::displayGrayBuffer(bool turnOffScreen, const unsigned char* lut, bool factoryMode) {
@@ -713,8 +731,7 @@ void FreeInkDisplay::copyGrayscaleMsbBuffers(const uint8_t* msbBuffer) {
   _driver->copyGrayscaleMsb(_bus, msbBuffer);
 }
 
-void FreeInkDisplay::writeGrayscalePlaneStrip(GrayPlane plane, const uint8_t* rows, uint16_t yStart,
-                                              uint16_t numRows) {
+void FreeInkDisplay::writeGrayscalePlaneStrip(GrayPlane plane, const uint8_t* rows, uint16_t yStart, uint16_t numRows) {
   syncPendingAsync();  // no-op in the reader flow (it waits first); guards misuse
   _driver->writeGrayscalePlaneStrip(_bus, plane == GRAY_PLANE_LSB ? freeink::GrayPlane::Lsb : freeink::GrayPlane::Msb,
                                     rows, yStart, numRows);
@@ -727,15 +744,13 @@ void FreeInkDisplay::cleanupGrayscaleBuffers(const uint8_t* bwBuffer) {
   _driver->cleanupGrayscaleBuffers(_bus, bwBuffer);
   // Restore frameBuffer so subsequent BW draws paint onto a valid BW baseline
   // rather than the stale LSB/MSB grayscale plane data that was there before.
-  if (frameBuffer && bwBuffer && frameBuffer != bwBuffer)
-    memcpy(frameBuffer, bwBuffer, bufferSize);
+  if (frameBuffer && bwBuffer && frameBuffer != bwBuffer) memcpy(frameBuffer, bwBuffer, bufferSize);
 }
 #ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
 void FreeInkDisplay::cleanupGrayscaleWithPreviousBuffer() {
   const uint8_t* baseline = frameBufferActive ? frameBufferActive : frameBuffer;
   _driver->cleanupGrayscaleBuffers(_bus, baseline);
-  if (frameBuffer && baseline && frameBuffer != baseline)
-    memcpy(frameBuffer, baseline, bufferSize);
+  if (frameBuffer && baseline && frameBuffer != baseline) memcpy(frameBuffer, baseline, bufferSize);
 }
 #endif
 
@@ -755,9 +770,7 @@ void FreeInkDisplay::setFastRefreshCutoffMs(uint16_t ms) {
   if (_driver) _driver->setFastRefreshCutoffMs(ms);
 }
 
-uint16_t FreeInkDisplay::fastRefreshCutoffMs() const {
-  return _driver ? _driver->fastRefreshCutoffMs() : 0;
-}
+uint16_t FreeInkDisplay::fastRefreshCutoffMs() const { return _driver ? _driver->fastRefreshCutoffMs() : 0; }
 
 void FreeInkDisplay::grayscaleRevert() {
   if (_driver) _driver->grayscaleRevert(_bus, frameBuffer);

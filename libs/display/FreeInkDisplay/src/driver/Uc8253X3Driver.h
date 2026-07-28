@@ -66,6 +66,7 @@ class Uc8253X3Driver : public PanelDriver {
   bool displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
   void displayFinish(EpdBus& bus, const uint8_t* fb) override;
   bool supportsAsyncDisplay() const override { return true; }
+  bool supportsDarkRedrive() const override { return true; }
 
   bool supportsStripGrayscale() const override { return true; }
   void displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMode fallback, bool turnOff) override;
@@ -114,6 +115,7 @@ class Uc8253X3Driver : public PanelDriver {
   bool _pendingTurnOff = false;
   bool _pendingDoFullSync = false;
   bool _pendingFastMode = false;
+  bool _pendingDarkRedrive = false;
 };
 
 PanelDriver& uc8253X3Driver();

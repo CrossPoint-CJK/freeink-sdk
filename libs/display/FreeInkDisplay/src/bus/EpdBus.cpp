@@ -302,11 +302,20 @@ void EpdBus::writeMirroredPlane(const uint8_t* plane, uint16_t height, uint16_t 
   }
 }
 
-void EpdBus::sendPlaneFlipped(uint8_t ramCmd, const uint8_t* plane, uint16_t height, uint16_t widthBytes) {
+void EpdBus::sendPlaneFlipped(uint8_t ramCmd, const uint8_t* plane, uint16_t height, uint16_t widthBytes, bool invert) {
   cmd(ramCmd);  // own CS pulse
   beginTxn();   // single CS-low burst for the whole plane
-  for (int y = static_cast<int>(height) - 1; y >= 0; y--) {
-    rawWriteBytes(plane + static_cast<uint32_t>(y) * widthBytes, widthBytes);
+  if (!invert) {
+    for (int y = static_cast<int>(height) - 1; y >= 0; y--) {
+      rawWriteBytes(plane + static_cast<uint32_t>(y) * widthBytes, widthBytes);
+    }
+  } else {
+    uint8_t row[128];
+    for (int y = static_cast<int>(height) - 1; y >= 0; y--) {
+      const uint8_t* source = plane + static_cast<uint32_t>(y) * widthBytes;
+      for (uint16_t x = 0; x < widthBytes; x++) row[x] = static_cast<uint8_t>(~source[x]);
+      rawWriteBytes(row, widthBytes);
+    }
   }
   endTxn();
 }

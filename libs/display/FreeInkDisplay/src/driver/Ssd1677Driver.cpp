@@ -240,13 +240,61 @@ void Ssd1677Driver::writeRam(EpdBus& bus, uint8_t ramCmd, const uint8_t* data, u
   bus.data(data, static_cast<uint16_t>(size));
 }
 
+void Ssd1677Driver::writeRamInverted(EpdBus& bus, uint8_t ramCmd, const uint8_t* data, uint32_t size) {
+  uint8_t chunk[256];
+  bus.cmd(ramCmd);
+  // SSD1677 accepts multiple data transactions after a RAM-write command. The
+  // legacy X4 implementation toggled CS for every inverted byte; chunking keeps
+  // the same protocol while avoiding a framebuffer-sized temporary allocation.
+  while (size > 0) {
+    const uint16_t chunkSize = static_cast<uint16_t>(size > sizeof(chunk) ? sizeof(chunk) : size);
+    for (uint16_t i = 0; i < chunkSize; i++) chunk[i] = static_cast<uint8_t>(~data[i]);
+    bus.data(chunk, chunkSize);
+    data += chunkSize;
+    size -= chunkSize;
+  }
+}
+
+void Ssd1677Driver::writeWindowRam(EpdBus& bus, uint8_t ramCmd, const uint8_t* fb, uint16_t x, uint16_t y,
+                                   uint16_t w, uint16_t h, bool invert) {
+  const uint16_t windowWidthBytes = w / 8;
+  uint8_t chunk[256];
+  bus.cmd(ramCmd);
+  for (uint16_t row = 0; row < h; row++) {
+    const uint8_t* source = fb + static_cast<uint32_t>(y + row) * _wb + x / 8;
+    if (!invert) {
+      bus.data(source, windowWidthBytes);
+      continue;
+    }
+
+    uint16_t remaining = windowWidthBytes;
+    while (remaining > 0) {
+      const uint16_t chunkSize = remaining > sizeof(chunk) ? sizeof(chunk) : remaining;
+      for (uint16_t i = 0; i < chunkSize; i++) chunk[i] = static_cast<uint8_t>(~source[i]);
+      bus.data(chunk, chunkSize);
+      source += chunkSize;
+      remaining -= chunkSize;
+    }
+  }
+}
+
 void Ssd1677Driver::refresh(EpdBus& bus, RefreshMode mode, bool turnOff, bool async) {
 #if defined(SSD1677_PROBE_DEBUG) && SSD1677_PROBE_DEBUG
   const uint32_t dbgStart = millis();
-  const char* dbgMode = (mode == RefreshMode::Full) ? "FULL" : (mode == RefreshMode::Half) ? "HALF" : "FAST";
+  const char* dbgMode = (mode == RefreshMode::Full)   ? "FULL"
+                        : (mode == RefreshMode::Half) ? "HALF"
+                        : (mode == RefreshMode::DarkRedrive) ? "DARK_REDRIVE" : "FAST";
 #endif
+  const bool fastMode = mode == RefreshMode::Fast || mode == RefreshMode::DarkRedrive;
+  if (mode == RefreshMode::DarkRedrive) {
+    // Dark redrive deliberately selects the normal fast/DU waveform. Both the
+    // override and 0x1C paths reload the built-in LUT, so the software state must
+    // stop claiming that the preceding grayscale LUT remains active.
+    _customLutActive = false;
+  }
+  const bool customLutActive = _customLutActive;
   bus.cmd(CMD_DISPLAY_UPDATE_CTRL1);
-  bus.data((mode == RefreshMode::Fast) ? CTRL1_NORMAL : CTRL1_BYPASS_RED);
+  bus.data(fastMode ? CTRL1_NORMAL : CTRL1_BYPASS_RED);
 
   // Per-board absolute update sequence (vendor 0x22 values). When set, it selects
   // the panel's waveform directly — including load-temperature and the partial/DU
@@ -254,15 +302,15 @@ void Ssd1677Driver::refresh(EpdBus& bus, RefreshMode mode, bool turnOff, bool as
   // doesn't trigger some panels' DU waveform (they then run the full waveform on
   // every "fast" refresh); these values fix that. Skipped while a custom grayscale
   // LUT is active (that path needs the 0x0C sequence with the loaded LUT).
-  const uint8_t seqOverride = (mode == RefreshMode::Fast) ? _cfg.fastSeqOverride
+  const uint8_t seqOverride = fastMode ? _cfg.fastSeqOverride
                               : (mode == RefreshMode::Half && _cfg.halfSeqOverride != 0)
                                   ? _cfg.halfSeqOverride
                                   : _cfg.fullSeqOverride;
-  if (seqOverride != 0 && !_customLutActive) {
+  if (seqOverride != 0 && !customLutActive) {
     // Track the border waveform to the refresh mode (vendor parity): a partial/DU
     // (fast) refresh leaves the border driven dark if it keeps the full-refresh
     // border, producing a black ring around the page. 0 = leave the init value.
-    const uint8_t border = (mode == RefreshMode::Fast) ? _cfg.borderWaveformFast
+    const uint8_t border = fastMode ? _cfg.borderWaveformFast
                            : (mode == RefreshMode::Half && _cfg.borderWaveformHalf != 0)
                                ? _cfg.borderWaveformHalf
                                : _cfg.borderWaveformFull;
@@ -309,8 +357,8 @@ void Ssd1677Driver::refresh(EpdBus& bus, RefreshMode mode, bool turnOff, bool as
     bus.cmd(CMD_WRITE_TEMP);
     bus.data(_cfg.halfRefreshTemp);
     displayMode |= 0xD4;
-  } else {  // Fast
-    displayMode |= _customLutActive ? 0x0C : 0x1C;
+  } else {  // Fast / DarkRedrive
+    displayMode |= customLutActive ? 0x0C : 0x1C;
   }
 
   bus.cmd(CMD_DISPLAY_UPDATE_CTRL2);
@@ -342,6 +390,10 @@ void Ssd1677Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev,
 // re-seeds the baseline itself (cleanupGrayscaleBuffers).
 bool Ssd1677Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode,
                                  bool turnOff) {
+  if (mode == RefreshMode::DarkRedrive) {
+    displayImpl(bus, fb, prev, mode, turnOff, /*async=*/false);
+    return false;
+  }
   displayImpl(bus, fb, prev, mode, turnOff, /*async=*/true);
   return true;
 }
@@ -353,6 +405,17 @@ void Ssd1677Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
 
 void Ssd1677Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff,
                                 bool async) {
+  if (mode == RefreshMode::DarkRedrive) {
+    _inGrayscaleMode = false;
+    setRamArea(bus, 0, 0, _w, _h);
+    writeRamInverted(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
+    writeRam(bus, CMD_WRITE_RAM_BW, fb, _bufferSize);
+    refresh(bus, RefreshMode::DarkRedrive, turnOff, /*async=*/false);
+    setRamArea(bus, 0, 0, _w, _h);
+    writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
+    return;
+  }
+
   // The first paint after boot/wake must be an absolute clean, not a partial/DU
   // refresh: a partial only drives pixels that differ from the RED "old" plane, so
   // it can't clear what is physically on the panel at boot (e.g. the sleep screen).
@@ -468,6 +531,24 @@ void Ssd1677Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t*
     writeRam(bus, CMD_WRITE_RAM_BW, windowBuffer.data(), windowBufferSize);
     writeRam(bus, CMD_WRITE_RAM_RED, windowBuffer.data(), windowBufferSize);
   }
+}
+
+void Ssd1677Driver::displayWindowDarkRedrive(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x,
+                                               uint16_t y, uint16_t w, uint16_t h, bool turnOff) {
+  (void)prev;
+  if (!fb || w == 0 || h == 0 || w > _w || h > _h || x > _w - w || y > _h - h || x % 8 != 0 ||
+      w % 8 != 0) {
+    return;
+  }
+
+  _inGrayscaleMode = false;
+  setRamArea(bus, x, y, w, h);
+  writeWindowRam(bus, CMD_WRITE_RAM_RED, fb, x, y, w, h, /*invert=*/true);
+  writeWindowRam(bus, CMD_WRITE_RAM_BW, fb, x, y, w, h, /*invert=*/false);
+  refresh(bus, RefreshMode::DarkRedrive, turnOff);
+
+  setRamArea(bus, x, y, w, h);
+  writeWindowRam(bus, CMD_WRITE_RAM_RED, fb, x, y, w, h, /*invert=*/false);
 }
 
 void Ssd1677Driver::seedPreviousFrame(EpdBus& bus, const uint8_t* buf) {

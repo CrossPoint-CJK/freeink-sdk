@@ -482,7 +482,7 @@ void FreeInkDisplay::displayBuffer(RefreshMode mode, bool turnOffScreen) {
   if (_panelSel != PanelSel::X3) _redRamSynced = true;
 }
 
-void FreeInkDisplay::displayBufferAsync(RefreshMode mode) { displayAsyncImpl(mode, /*turnOffScreen=*/false); }
+void FreeInkDisplay::displayBufferAsync(RefreshMode mode, bool turnOffScreen) { displayAsyncImpl(mode, turnOffScreen); }
 
 void FreeInkDisplay::displayAsyncImpl(RefreshMode mode, bool turnOffScreen, bool noShadow) {
   if (mode == DARK_REDRIVE) {

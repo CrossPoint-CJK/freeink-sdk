@@ -112,7 +112,7 @@ class FreeInkDisplay {
   // one extra frame buffer (lazily heap-allocated) holding the last-displayed
   // frame as the differential baseline; if that allocation fails it falls
   // back to the blocking path.
-  void displayBufferAsync(RefreshMode mode = FAST_REFRESH);
+  void displayBufferAsync(RefreshMode mode = FAST_REFRESH, bool turnOffScreen = false);
   // Async refresh without the single-buffer shadow (no extra RAM). The caller
   // promises (a) not to touch the framebuffer until the refresh completes
   // (waitRefreshComplete() / refreshBusy()==false / any blocking call), and

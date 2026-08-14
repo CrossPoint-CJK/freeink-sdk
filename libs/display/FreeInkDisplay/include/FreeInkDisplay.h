@@ -65,8 +65,10 @@ class FreeInkDisplay {
 
   // Frame buffer operations
   void clearScreen(uint8_t color = 0xFF) const;
-  void drawImage(const uint8_t* imageData, uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool fromProgmem = false) const;
-  void drawImageTransparent(const uint8_t* imageData, uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool fromProgmem = false) const;
+  void drawImage(const uint8_t* imageData, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                 bool fromProgmem = false) const;
+  void drawImageTransparent(const uint8_t* imageData, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                            bool fromProgmem = false) const;
 #ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
   void swapBuffers();
 #endif
@@ -130,6 +132,9 @@ class FreeInkDisplay {
     finishDisplayAsync();
     syncPendingAsync();
   }
+  // Release the lazily allocated single-buffer async baseline while keeping
+  // the primary framebuffer available. Waits for any pending refresh first.
+  void releaseAsyncShadow();
   // True when the active driver's displayAsync() genuinely returns while the
   // panel refreshes; false where it falls back to a blocking refresh. Callers
   // can skip overlap scaffolding (e.g. whole-plane grayscale buffers) when

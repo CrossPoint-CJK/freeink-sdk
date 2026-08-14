@@ -297,6 +297,13 @@ void FreeInkDisplay::releaseBuffers() {
   _shadowValid = false;
 }
 
+void FreeInkDisplay::releaseAsyncShadow() {
+  syncPendingAsync();
+  free(_asyncShadow);
+  _asyncShadow = nullptr;
+  _shadowValid = false;
+}
+
 bool FreeInkDisplay::reallocBuffers() {
 #ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
   // While lent, frameBuffer0/1 still hold the block, so the slot checks below

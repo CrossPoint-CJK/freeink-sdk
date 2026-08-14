@@ -157,16 +157,32 @@ uint8_t InputManager::getState() {
 
 InputManager::ButtonHook InputManager::s_buttonHook = nullptr;
 
-void InputManager::beginAsync(const uint8_t taskPriority, const uint32_t pollMs, const uint8_t queueLen) {
-  if (_asyncTask) return;  // already running
+bool InputManager::beginAsync(const uint8_t taskPriority, const uint32_t pollMs, const uint8_t queueLen) {
+  if (_asyncTask) return true;  // already running
   _asyncPollMs = pollMs;
   _asyncQueue = xQueueCreate(queueLen, sizeof(uint8_t));
-  if (!_asyncQueue) return;
+  if (!_asyncQueue) return false;
+  _asyncReleaseQueue = xQueueCreate(queueLen, sizeof(uint8_t));
+  if (!_asyncReleaseQueue) {
+    vQueueDelete(_asyncQueue);
+    _asyncQueue = nullptr;
+    return false;
+  }
   _asyncTapQueue = xQueueCreate(queueLen, sizeof(float) * 2);
   _asyncSwipeQueue = xQueueCreate(queueLen, sizeof(float) * 4);
-  xTaskCreate(asyncTaskTrampoline, "fi_input", 4096, this, taskPriority, &_asyncTask);
+  if (xTaskCreate(asyncTaskTrampoline, "fi_input", 4096, this, taskPriority, &_asyncTask) != pdPASS) {
+    vQueueDelete(_asyncQueue);
+    vQueueDelete(_asyncReleaseQueue);
+    if (_asyncTapQueue) vQueueDelete(_asyncTapQueue);
+    if (_asyncSwipeQueue) vQueueDelete(_asyncSwipeQueue);
+    _asyncQueue = nullptr;
+    _asyncReleaseQueue = nullptr;
+    _asyncTapQueue = nullptr;
+    _asyncSwipeQueue = nullptr;
+    return false;
+  }
+  return true;
 }
-
 void InputManager::asyncTaskTrampoline(void* self) { static_cast<InputManager*>(self)->asyncPoll(); }
 
 void InputManager::asyncPoll() {
@@ -175,6 +191,7 @@ void InputManager::asyncPoll() {
     update();
     for (const uint8_t b : kButtons) {
       if (wasPressed(b)) xQueueSend(_asyncQueue, &b, 0);
+      if (wasReleased(b)) xQueueSend(_asyncReleaseQueue, &b, 0);
     }
     float tap[2];
     if (_asyncTapQueue && wasTouchTap(tap[0], tap[1])) {
@@ -191,6 +208,11 @@ void InputManager::asyncPoll() {
 bool InputManager::popPress(uint8_t& button) {
   if (!_asyncQueue) return false;
   return xQueueReceive(_asyncQueue, &button, 0) == pdTRUE;
+}
+
+bool InputManager::popRelease(uint8_t& button) {
+  if (!_asyncReleaseQueue) return false;
+  return xQueueReceive(_asyncReleaseQueue, &button, 0) == pdTRUE;
 }
 
 bool InputManager::popTouchTap(float& nx, float& ny) {

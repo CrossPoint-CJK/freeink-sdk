@@ -133,7 +133,8 @@ class FreeInkDisplay {
     syncPendingAsync();
   }
   // Release the lazily allocated single-buffer async baseline while keeping
-  // the primary framebuffer available. Waits for any pending refresh first.
+  // the primary framebuffer available. Waits for any pending refresh first
+  // and seeds the displayed shadow into controller RAM before freeing it.
   void releaseAsyncShadow();
   // True when the active driver's displayAsync() genuinely returns while the
   // panel refreshes; false where it falls back to a blocking refresh. Callers
@@ -353,9 +354,10 @@ class FreeInkDisplay {
 
   // Async refresh state: pending flag + (single-buffer mode) a lazily
   // allocated shadow of the last-displayed frame, used as the differential
-  // baseline while the app redraws the live framebuffer. _shadowValid drops
-  // whenever a blocking display path runs (the controller RAM then holds the
-  // baseline again).
+  // baseline while the app redraws the live framebuffer. Window refreshes use
+  // and patch this same shadow so an async full frame can safely transition to
+  // low-latency partial updates. _shadowValid drops whenever a blocking full
+  // display path runs (the controller RAM then holds the baseline again).
   // One pending flag for every deferred refresh (X4 async fire, X3 split);
   // drained by syncPendingAsync() through the driver's displayFinish().
   bool _refreshPending = false;

@@ -282,6 +282,12 @@ void FreeInkDisplay::releaseBuffers() {
   if (_secondaryLent) return;
 #endif
   syncPendingAsync();  // a refresh in flight was fed from these buffers
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  // Shadowed async updates leave RED holding the frame from before the latest
+  // refresh. Preserve the displayed frame in controller RAM before freeing the
+  // only host-side copy of that baseline.
+  if (_shadowValid && _asyncShadow != nullptr) _driver->seedPreviousFrame(_bus, _asyncShadow);
+#endif
   free(frameBuffer0);
   frameBuffer0 = nullptr;
   frameBuffer = nullptr;
@@ -299,6 +305,9 @@ void FreeInkDisplay::releaseBuffers() {
 
 void FreeInkDisplay::releaseAsyncShadow() {
   syncPendingAsync();
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  if (_shadowValid && _asyncShadow != nullptr) _driver->seedPreviousFrame(_bus, _asyncShadow);
+#endif
   free(_asyncShadow);
   _asyncShadow = nullptr;
   _shadowValid = false;
@@ -329,6 +338,12 @@ uint8_t* FreeInkDisplay::lendBuildStorage(uint32_t* sizeOut) {
     return nullptr;
   }
   syncPendingAsync();  // a refresh in flight was reading these bytes
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  // The build will overwrite the live framebuffer and make the host shadow
+  // unusable. Move its displayed-frame baseline into controller RAM first so
+  // the full frame drawn after the loan diffs against what is actually visible.
+  if (_shadowValid && _asyncShadow != nullptr) _driver->seedPreviousFrame(_bus, _asyncShadow);
+#endif
   _buildLent = true;
   frameBuffer = nullptr;                          // rendering is unavailable while the bytes are lent
   _shadowValid = false;                           // controller baseline no longer matches
@@ -476,6 +491,10 @@ void FreeInkDisplay::displayBuffer(RefreshMode mode, bool turnOffScreen) {
 #endif
   syncPendingAsync();
 #ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  // Restore the displayed async baseline to controller RAM, then keep the
+  // driver's ordinary single-buffer blocking path. That path performs its
+  // normal post-waveform BW/RED resync for every refresh mode.
+  if (_shadowValid && _asyncShadow != nullptr) _driver->seedPreviousFrame(_bus, _asyncShadow);
   _driver->display(_bus, frameBuffer, nullptr, toInternal(mode), turnOffScreen);
   // The blocking path resynced the controller's baseline from the live
   // framebuffer; the async shadow no longer matches what is displayed.
@@ -652,8 +671,11 @@ void FreeInkDisplay::displayWindowDarkRedrive(uint16_t x, uint16_t y, uint16_t w
 
   syncPendingAsync();
 #ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
-  _driver->displayWindowDarkRedrive(_bus, frameBuffer, nullptr, x, y, w, h, turnOffScreen);
-  _shadowValid = false;
+  _driver->displayWindowDarkRedrive(_bus, frameBuffer, _shadowValid ? _asyncShadow : nullptr, x, y, w, h,
+                                    turnOffScreen);
+  if (_shadowValid && _asyncShadow != nullptr) {
+    syncWindowToActive(_asyncShadow, frameBuffer, displayWidthBytes, x, y, w, h);
+  }
 #else
   _driver->displayWindowDarkRedrive(_bus, frameBuffer, frameBufferActive, x, y, w, h, turnOffScreen);
   if (frameBufferActive != nullptr) {
@@ -675,8 +697,10 @@ void FreeInkDisplay::displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t 
 #endif
   syncPendingAsync();
 #ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
-  _driver->displayWindow(_bus, frameBuffer, nullptr, x, y, w, h, turnOffScreen);
-  _shadowValid = false;
+  _driver->displayWindow(_bus, frameBuffer, _shadowValid ? _asyncShadow : nullptr, x, y, w, h, turnOffScreen);
+  if (_shadowValid && _asyncShadow != nullptr) {
+    syncWindowToActive(_asyncShadow, frameBuffer, displayWidthBytes, x, y, w, h);
+  }
 #else
   _driver->displayWindow(_bus, frameBuffer, frameBufferActive, x, y, w, h, turnOffScreen);
   if (frameBufferActive != nullptr) {

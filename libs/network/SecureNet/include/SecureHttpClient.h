@@ -39,7 +39,10 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -157,8 +160,8 @@ class SecureHttpClient {
       const int status = sendRequestOnce(activeMethod.c_str(), activePayload, activePayloadLen, onData, shouldAbort);
       if (status < 0 || hop >= _followRedirects || !isRedirectStatus(status)) return status;
 
-      const std::string location = getHeader("location");
-      if (location.empty()) return status;
+      const char* location = getHeader("location");
+      if (!location || !*location) return status;
       const std::string base = _scheme + "://" + hostHeader() + _path;
       std::string next;
       if (!resolveUrl(base, location, next)) return status;
@@ -193,7 +196,7 @@ class SecureHttpClient {
                       const AbortCallback& shouldAbort = nullptr) {
     _status = 0;
     _body.clear();
-    _responseHeaders.clear();
+    _location.reset();
     _contentLength = 0;
     _haveContentLength = false;
     _bodyComplete = false;
@@ -218,41 +221,57 @@ class SecureHttpClient {
       }
 
       const unsigned long headerDeadline = millis() + _timeoutMs;
-      std::string line;
-      if (!readLine(*_conn, line, headerDeadline, shouldAbort)) {
+      char line[MAX_HEADER_LINE + 1];
+      if (!readLine(*_conn, line, sizeof(line), headerDeadline, shouldAbort)) {
         closeConnection();
         if (reusing && attempt == 0 && !_aborted) continue;
         return -1;
       }
       // "HTTP/1.1 200 OK" — the status code starts at offset 9.
-      _status = line.size() >= 12 ? atoi(line.c_str() + 9) : 0;
+      _status = strlen(line) >= 12 ? atoi(line + 9) : 0;
       // HTTP/1.0 peers default to connection-per-request; only an explicit
       // Connection: keep-alive header (below) overrides that.
-      bool keepAlive = line.compare(0, 9, "HTTP/1.0 ") != 0;
+      bool keepAlive = strncmp(line, "HTTP/1.0 ", 9) != 0;
 
-      std::string transferEncoding;
-      while (readLine(*_conn, line, headerDeadline, shouldAbort)) {
-        if (line.empty()) break;  // end of headers
-        const size_t colon = line.find(':');
-        if (colon == std::string::npos) continue;
-        std::string name = line.substr(0, colon);
-        std::string value = line.substr(colon + 1);
-        while (!value.empty() && value.front() == ' ') value.erase(value.begin());
-        std::transform(name.begin(), name.end(), name.begin(),
-                       [](unsigned char c) { return static_cast<char>(tolower(c)); });
-        _responseHeaders.push_back(Header{name, value});
-        if (name == "content-length") {
-          _contentLength = static_cast<size_t>(strtoul(value.c_str(), nullptr, 10));
+      bool transferEncodingPresent = false;
+      bool transferEncodingChunked = false;
+      bool transferEncodingIdentity = false;
+      size_t headerCount = 0;
+      for (;;) {
+        if (!readLine(*_conn, line, sizeof(line), headerDeadline, shouldAbort)) {
+          closeConnection();
+          return -1;
+        }
+        if (line[0] == '\0') break;  // end of headers
+        if (++headerCount > MAX_RESPONSE_HEADERS) {
+          closeConnection();
+          return -1;
+        }
+
+        char* colon = strchr(line, ':');
+        if (!colon) continue;
+        *colon = '\0';
+        char* value = colon + 1;
+        while (*value == ' ' || *value == '\t') ++value;
+        char* valueEnd = value + strlen(value);
+        while (valueEnd > value && (valueEnd[-1] == ' ' || valueEnd[-1] == '\t')) --valueEnd;
+        *valueEnd = '\0';
+
+        if (asciiEqualsIgnoreCase(line, "content-length")) {
+          _contentLength = static_cast<size_t>(strtoul(value, nullptr, 10));
           _haveContentLength = true;
-        } else if (name == "transfer-encoding") {
-          std::transform(value.begin(), value.end(), value.begin(),
-                         [](unsigned char c) { return static_cast<char>(tolower(c)); });
-          transferEncoding = value;
-        } else if (name == "connection") {
-          std::string v = value;
-          std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
-          if (v.find("close") != std::string::npos) keepAlive = false;
-          else if (v.find("keep-alive") != std::string::npos) keepAlive = true;
+        } else if (asciiEqualsIgnoreCase(line, "transfer-encoding")) {
+          transferEncodingPresent = true;
+          transferEncodingChunked = asciiContainsIgnoreCase(value, "chunked");
+          transferEncodingIdentity = asciiEqualsIgnoreCase(value, "identity");
+        } else if (asciiEqualsIgnoreCase(line, "connection")) {
+          if (asciiContainsIgnoreCase(value, "close"))
+            keepAlive = false;
+          else if (asciiContainsIgnoreCase(value, "keep-alive"))
+            keepAlive = true;
+        } else if (asciiEqualsIgnoreCase(line, "location") && !storeLocation(value)) {
+          closeConnection();
+          return -1;
         }
       }
       if (_aborted) {
@@ -272,9 +291,9 @@ class SecureHttpClient {
       _reportProgress = !discardBody && static_cast<bool>(_progress);
 
       bool reusableFraming = true;
-      if (transferEncoding.find("chunked") != std::string::npos) {
+      if (transferEncodingChunked) {
         _bodyComplete = readChunked(*_conn, bodySink, shouldAbort);
-      } else if (transferEncoding.empty() || transferEncoding == "identity") {
+      } else if (!transferEncodingPresent || transferEncodingIdentity) {
         if (_haveContentLength) {
           _bodyComplete = readFixed(*_conn, _contentLength, bodySink, shouldAbort);
         } else {
@@ -303,13 +322,9 @@ class SecureHttpClient {
   bool hasContentLength() const { return _haveContentLength; }
   size_t getContentLength() const { return _contentLength; }
 
-  std::string getHeader(const std::string& headerName) const {
-    std::string normalized = headerName;
-    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                   [](unsigned char c) { return static_cast<char>(tolower(c)); });
-    const auto found = std::find_if(_responseHeaders.begin(), _responseHeaders.end(),
-                                    [&normalized](const Header& header) { return header.name == normalized; });
-    return found == _responseHeaders.end() ? "" : found->value;
+  const char* getHeader(const char* headerName) const {
+    if (headerName && asciiEqualsIgnoreCase(headerName, "location") && _location) return _location.get();
+    return "";
   }
 
   static bool resolveUrl(const std::string& baseUrl, const std::string& location, std::string& resolved) {
@@ -338,10 +353,42 @@ class SecureHttpClient {
   static bool tls13Available() { return SecureClient::tls13Available(); }
 
  private:
-  struct Header {
-    std::string name;
-    std::string value;
-  };
+  static bool asciiEqualsIgnoreCase(const char* left, const char* right) {
+    if (!left || !right) return false;
+    while (*left && *right) {
+      if (tolower(static_cast<unsigned char>(*left)) != tolower(static_cast<unsigned char>(*right))) return false;
+      ++left;
+      ++right;
+    }
+    return *left == '\0' && *right == '\0';
+  }
+
+  static bool asciiContainsIgnoreCase(const char* text, const char* needle) {
+    if (!text || !needle || !*needle) return false;
+    for (; *text; ++text) {
+      const char* haystackCursor = text;
+      const char* needleCursor = needle;
+      while (*haystackCursor && *needleCursor &&
+             tolower(static_cast<unsigned char>(*haystackCursor)) ==
+                 tolower(static_cast<unsigned char>(*needleCursor))) {
+        ++haystackCursor;
+        ++needleCursor;
+      }
+      if (*needleCursor == '\0') return true;
+    }
+    return false;
+  }
+
+  bool storeLocation(const char* value) {
+    if (!value) return false;
+    const size_t length = strlen(value);
+    if (length > MAX_HEADER_LINE) return false;
+    auto location = std::unique_ptr<char[]>(new (std::nothrow) char[length + 1]);
+    if (!location) return false;
+    memcpy(location.get(), value, length + 1);
+    _location = std::move(location);
+    return true;
+  }
 
   static bool isRedirectStatus(int status) {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
@@ -372,9 +419,7 @@ class SecureHttpClient {
     return !host.empty() && (scheme == "http" || scheme == "https");
   }
 
-  std::string hostHeader() const {
-    return hostHeaderFor(_scheme, _host, _port);
-  }
+  std::string hostHeader() const { return hostHeaderFor(_scheme, _host, _port); }
 
   static std::string hostHeaderFor(const std::string& scheme, const std::string& host, uint16_t port) {
     const uint16_t defaultPort = scheme == "https" ? 443 : 80;
@@ -464,21 +509,27 @@ class SecureHttpClient {
     return true;
   }
 
-  // Reads one CRLF-terminated line (CR stripped). Returns false on timeout, a
-  // closed connection with no pending data, or an over-long line.
-  bool readLine(Client& c, std::string& line, unsigned long deadline, const AbortCallback& shouldAbort = nullptr) {
-    line.clear();
+  // Reads one CRLF-terminated line (CR stripped) into a caller-owned fixed
+  // buffer. Returns false on timeout, a closed connection with no pending
+  // data, or an over-long line. This path must not allocate: it runs after a
+  // TLS handshake when the ESP32-C3 heap is at its most fragmented.
+  bool readLine(Client& c, char* line, const size_t capacity, unsigned long deadline,
+                const AbortCallback& shouldAbort = nullptr) {
+    if (!line || capacity < 2) return false;
+    size_t length = 0;
+    line[0] = '\0';
     while (static_cast<int32_t>(millis() - deadline) < 0) {
       if (isAborted(shouldAbort)) return false;
       while (c.available() > 0) {
         const int ch = c.read();
         if (ch < 0) break;
         if (ch == '\n') {
-          if (!line.empty() && line.back() == '\r') line.pop_back();
+          if (length > 0 && line[length - 1] == '\r') --length;
+          line[length] = '\0';
           return true;
         }
-        if (line.size() >= MAX_LINE) return false;
-        line += static_cast<char>(ch);
+        if (length + 1 >= capacity) return false;
+        line[length++] = static_cast<char>(ch);
       }
       if (!c.connected() && c.available() == 0) return false;
       delay(1);
@@ -528,22 +579,27 @@ class SecureHttpClient {
 
   // Decodes a chunked body. Stops at the zero-size chunk and drains trailers.
   bool readChunked(Client& c, const DataCallback& onData, const AbortCallback& shouldAbort = nullptr) {
-    std::string line;
+    char line[MAX_CHUNK_LINE + 1];
     for (;;) {
       if (isAborted(shouldAbort)) return false;
-      if (!readLine(c, line, millis() + _timeoutMs, shouldAbort)) return false;
-      const size_t ext = line.find(';');
-      const std::string sizeText = ext == std::string::npos ? line : line.substr(0, ext);
+      if (!readLine(c, line, sizeof(line), millis() + _timeoutMs, shouldAbort)) return false;
+      if (char* extension = strchr(line, ';')) *extension = '\0';
       char* parseEnd = nullptr;
-      const unsigned long size = strtoul(sizeText.c_str(), &parseEnd, 16);
-      if (parseEnd == sizeText.c_str()) return false;
+      const unsigned long size = strtoul(line, &parseEnd, 16);
+      if (parseEnd == line || *parseEnd != '\0') return false;
       if (size == 0) {
-        while (readLine(c, line, millis() + _timeoutMs, shouldAbort) && !line.empty()) {
+        char trailer[MAX_HEADER_LINE + 1];
+        size_t trailerCount = 0;
+        for (;;) {
+          if (!readLine(c, trailer, sizeof(trailer), millis() + _timeoutMs, shouldAbort)) return false;
+          if (trailer[0] == '\0') return !_aborted;
+          if (++trailerCount > MAX_RESPONSE_HEADERS) return false;
         }
-        return !_aborted;
       }
       if (!readFixed(c, size, onData, shouldAbort)) return false;
-      if (!readLine(c, line, millis() + _timeoutMs, shouldAbort)) return false;  // consume trailing CRLF
+      if (!readLine(c, line, sizeof(line), millis() + _timeoutMs, shouldAbort) || line[0] != '\0') {
+        return false;  // consume trailing CRLF
+      }
     }
   }
 
@@ -553,7 +609,9 @@ class SecureHttpClient {
   // connection mid-stream; 2 KB removed the stall. Stack-allocated in the
   // body readers, so kept modest.
   static constexpr size_t READ_CHUNK = 2048;
-  static constexpr size_t MAX_LINE = 4096;  // header / chunk-size line cap
+  static constexpr size_t MAX_HEADER_LINE = 1024;
+  static constexpr size_t MAX_CHUNK_LINE = 64;
+  static constexpr size_t MAX_RESPONSE_HEADERS = 64;
 
   // Kept-alive connection state. _conn points at _secure or _plain while a
   // connection is held open, and null otherwise.
@@ -569,7 +627,7 @@ class SecureHttpClient {
   std::string _host;
   std::string _path;
   std::string _body;
-  std::vector<Header> _responseHeaders;
+  std::unique_ptr<char[]> _location;
   uint16_t _port = 0;
   int _status = 0;
   size_t _contentLength = 0;

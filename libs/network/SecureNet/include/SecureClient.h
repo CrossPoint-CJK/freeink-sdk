@@ -32,6 +32,10 @@ class SecureClient : public Client {
   // Certificate / verification configuration (applied before connect()).
   void setCACert(const char* rootCA);
   void setInsecure();  // skip peer verification (testing only)
+  // Start with a TLS 1.2 ClientHello instead of first attempting auto/TLS 1.3.
+  // Useful for known RSA endpoints on memory-constrained devices where a failed
+  // higher-version attempt would consume the heap needed by the retry.
+  void setTls12Only(bool enabled);
 
   // Connect and perform a TLS 1.3 handshake to host:port (uses the SNI host).
   int connect(IPAddress ip, uint16_t port) override;
@@ -57,6 +61,7 @@ class SecureClient : public Client {
   WiFiClient _transport;
   const char* _rootCA = nullptr;
   bool _insecure = false;
+  bool _tls12Only = false;
   void* _ssl = nullptr;  // WOLFSSL* (opaque to keep wolfSSL headers out of here)
   void* _ctx = nullptr;  // WOLFSSL_CTX*
   bool _connected = false;

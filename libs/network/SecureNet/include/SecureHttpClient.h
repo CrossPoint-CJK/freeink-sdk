@@ -73,6 +73,9 @@ class SecureHttpClient {
     _insecure = false;
   }
   void setTimeout(uint32_t ms) { _timeoutMs = ms; }
+  // Pin TLS connections opened by this HTTP client to TLS 1.2. The policy is
+  // retained across redirects, including cross-host GitHub Release hops.
+  void setTls12Only(bool enabled) { _tls12Only = enabled; }
   // Progress reporting for response bodies (download meters). Called after
   // each delivered chunk with the running byte count; never called for
   // drained redirect bodies. Returning false aborts the transfer (reported
@@ -173,10 +176,15 @@ class SecureHttpClient {
       // Refuse to silently drop transport security: a https -> http redirect
       // stops here (the caller sees the 3xx) unless explicitly allowed.
       if (_scheme == "https" && scheme == "http" && !_allowRedirectDowngrade) return status;
-      _scheme = scheme;
-      _host = host;
-      _path = path;
+      _scheme = std::move(scheme);
+      _host = std::move(host);
+      _path = std::move(path);
       _port = port;
+      // The redirect URL can approach 1 KB. Once parsed into the next request
+      // state, release the stored Location before starting another TLS
+      // handshake on the X4's constrained heap. Loop-local strings are also
+      // destroyed before the next iteration.
+      _location.reset();
 
       // 303 always continues as GET; after 301/302, long-standing convention
       // downgrades POST to GET too. 307/308 preserve method and body.
@@ -195,6 +203,7 @@ class SecureHttpClient {
   int sendRequestOnce(const char* method, const uint8_t* payload, size_t payloadLen, const DataCallback& onData,
                       const AbortCallback& shouldAbort = nullptr) {
     _status = 0;
+    _failureStage = "";
     _body.clear();
     _location.reset();
     _contentLength = 0;
@@ -211,13 +220,13 @@ class SecureHttpClient {
     // connection is a real error and is not retried.
     for (int attempt = 0; attempt < 2; ++attempt) {
       const bool reusing = connectionMatches();
-      if (isAborted(shouldAbort)) return -1;
-      if (!ensureConnected()) return -1;
+      if (isAborted(shouldAbort)) return requestFailure("aborted-before-connect");
+      if (!ensureConnected()) return requestFailure("connect");
 
       if (!writeRequest(method, payload, payloadLen)) {
         closeConnection();
         if (reusing && attempt == 0) continue;
-        return -1;
+        return requestFailure("write-request");
       }
 
       const unsigned long headerDeadline = millis() + _timeoutMs;
@@ -225,7 +234,7 @@ class SecureHttpClient {
       if (!readLine(*_conn, line, sizeof(line), headerDeadline, shouldAbort)) {
         closeConnection();
         if (reusing && attempt == 0 && !_aborted) continue;
-        return -1;
+        return requestFailure("status-line");
       }
       // "HTTP/1.1 200 OK" — the status code starts at offset 9.
       _status = strlen(line) >= 12 ? atoi(line + 9) : 0;
@@ -238,15 +247,21 @@ class SecureHttpClient {
       bool transferEncodingIdentity = false;
       size_t headerCount = 0;
       for (;;) {
-        if (!readLine(*_conn, line, sizeof(line), headerDeadline, shouldAbort)) {
+        bool headerTruncated = false;
+        if (!readLine(*_conn, line, sizeof(line), headerDeadline, shouldAbort, &headerTruncated)) {
           closeConnection();
-          return -1;
+          return requestFailure("response-header-line");
         }
         if (line[0] == '\0') break;  // end of headers
         if (++headerCount > MAX_RESPONSE_HEADERS) {
           closeConnection();
-          return -1;
+          return requestFailure("response-header-count");
         }
+        if (headerTruncated && isCriticalResponseHeader(line)) {
+          closeConnection();
+          return requestFailure("critical-header-truncated");
+        }
+        if (headerTruncated) continue;
 
         char* colon = strchr(line, ':');
         if (!colon) continue;
@@ -271,12 +286,12 @@ class SecureHttpClient {
             keepAlive = true;
         } else if (asciiEqualsIgnoreCase(line, "location") && !storeLocation(value)) {
           closeConnection();
-          return -1;
+          return requestFailure("location-store");
         }
       }
       if (_aborted) {
         closeConnection();
-        return -1;
+        return requestFailure("aborted-after-headers");
       }
 
       // A close-delimited body (no framing) ends WITH the connection, so it can
@@ -313,6 +328,7 @@ class SecureHttpClient {
     return -1;
   }
 
+  const char* getFailureStage() const { return _failureStage; }
   const std::string& getString() const { return _body; }
   int getStatus() const { return _status; }
   int getSize() const { return static_cast<int>(_body.size()); }
@@ -353,6 +369,11 @@ class SecureHttpClient {
   static bool tls13Available() { return SecureClient::tls13Available(); }
 
  private:
+  int requestFailure(const char* stage) {
+    _failureStage = stage;
+    return -1;
+  }
+
   static bool asciiEqualsIgnoreCase(const char* left, const char* right) {
     if (!left || !right) return false;
     while (*left && *right) {
@@ -377,6 +398,17 @@ class SecureHttpClient {
       if (*needleCursor == '\0') return true;
     }
     return false;
+  }
+
+  static bool isCriticalResponseHeader(char* line) {
+    char* colon = line ? strchr(line, ':') : nullptr;
+    if (!colon) return false;
+    *colon = '\0';
+    const bool critical = asciiEqualsIgnoreCase(line, "content-length") ||
+                          asciiEqualsIgnoreCase(line, "transfer-encoding") ||
+                          asciiEqualsIgnoreCase(line, "connection") || asciiEqualsIgnoreCase(line, "location");
+    *colon = ':';
+    return critical;
   }
 
   bool storeLocation(const char* value) {
@@ -445,6 +477,7 @@ class SecureHttpClient {
       } else if (_rootCA) {
         _secure.setCACert(_rootCA);
       }
+      _secure.setTls12Only(_tls12Only);
       _secure.setTimeout(_timeoutMs / 1000);
       if (!_secure.connect(_host.c_str(), _port)) return false;
       _conn = &_secure;
@@ -511,11 +544,14 @@ class SecureHttpClient {
 
   // Reads one CRLF-terminated line (CR stripped) into a caller-owned fixed
   // buffer. Returns false on timeout, a closed connection with no pending
-  // data, or an over-long line. This path must not allocate: it runs after a
-  // TLS handshake when the ESP32-C3 heap is at its most fragmented.
+  // data, or an over-long line when the caller requires strict parsing. Header
+  // callers may pass truncated: in that mode the prefix is retained, the rest
+  // of the line is drained without allocation, and truncated is set so only
+  // non-critical response headers can be ignored safely.
   bool readLine(Client& c, char* line, const size_t capacity, unsigned long deadline,
-                const AbortCallback& shouldAbort = nullptr) {
+                const AbortCallback& shouldAbort = nullptr, bool* truncated = nullptr) {
     if (!line || capacity < 2) return false;
+    if (truncated) *truncated = false;
     size_t length = 0;
     line[0] = '\0';
     while (static_cast<int32_t>(millis() - deadline) < 0) {
@@ -528,7 +564,11 @@ class SecureHttpClient {
           line[length] = '\0';
           return true;
         }
-        if (length + 1 >= capacity) return false;
+        if (length + 1 >= capacity) {
+          if (!truncated) return false;
+          *truncated = true;
+          continue;
+        }
         line[length++] = static_cast<char>(ch);
       }
       if (!c.connected() && c.available() == 0) return false;
@@ -622,6 +662,7 @@ class SecureHttpClient {
   uint16_t _connPort = 0;
   bool _connHttps = false;
   bool _reuse = true;
+  bool _tls12Only = false;
 
   std::string _scheme;
   std::string _host;
@@ -630,6 +671,7 @@ class SecureHttpClient {
   std::unique_ptr<char[]> _location;
   uint16_t _port = 0;
   int _status = 0;
+  const char* _failureStage = "";
   size_t _contentLength = 0;
   const char* _rootCA = nullptr;
   std::string _userAgent = "FreeInk-ESP32";

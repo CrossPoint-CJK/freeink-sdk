@@ -510,9 +510,12 @@ class SecureHttpClient {
   }
 
   // Reads one CRLF-terminated line (CR stripped) into a caller-owned fixed
-  // buffer. Returns false on timeout, a closed connection with no pending
-  // data, or an over-long line. This path must not allocate: it runs after a
-  // TLS handshake when the ESP32-C3 heap is at its most fragmented.
+  // buffer. Returns false on timeout or a closed connection with no pending
+  // data. An over-long line is truncated at capacity-1 and the remainder is
+  // drained to the line terminator, so parsing can continue with later
+  // headers (GitHub 302 responses carry a ~3.6 KB Content-Security-Policy
+  // header that used to abort the whole download). Callers must treat a full
+  // buffer as possibly-truncated input. This path must not allocate: it runs
   bool readLine(Client& c, char* line, const size_t capacity, unsigned long deadline,
                 const AbortCallback& shouldAbort = nullptr) {
     if (!line || capacity < 2) return false;
@@ -528,7 +531,21 @@ class SecureHttpClient {
           line[length] = '\0';
           return true;
         }
-        if (length + 1 >= capacity) return false;
+        if (length + 1 >= capacity) {
+          // Over-long line: keep what fits and drain to the terminator so
+          // subsequent headers are still parsed (see function comment).
+          line[capacity - 1] = '\0';
+          while (static_cast<int32_t>(millis() - deadline) < 0) {
+            if (isAborted(shouldAbort)) return false;
+            while (c.available() > 0) {
+              const int dc = c.read();
+              if (dc == '\n') return true;
+            }
+            if (!c.connected() && c.available() == 0) return false;
+            delay(1);
+          }
+          return false;
+        }
         line[length++] = static_cast<char>(ch);
       }
       if (!c.connected() && c.available() == 0) return false;

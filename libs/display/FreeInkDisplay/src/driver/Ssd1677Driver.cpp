@@ -434,6 +434,7 @@ void Ssd1677Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* p
     writeRam(bus, CMD_WRITE_RAM_BW, fb, _bufferSize);
     refresh(bus, RefreshMode::DarkRedrive, turnOff, /*async=*/false);
     setRamArea(bus, 0, 0, _w, _h);
+    writeRam(bus, CMD_WRITE_RAM_BW, fb, _bufferSize);
     writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
     return;
   }
@@ -530,11 +531,12 @@ void Ssd1677Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t*
 
   refresh(bus, RefreshMode::Fast, turnOff);
 
-  if (prev == nullptr) {
-    setRamArea(bus, x, y, w, h);
-    writeWindowRam(bus, CMD_WRITE_RAM_BW, fb, x, y, w, h, /*invert=*/false);
-    writeWindowRam(bus, CMD_WRITE_RAM_RED, fb, x, y, w, h, /*invert=*/false);
-  }
+  // A differential activation consumes RED as the old-frame plane. Re-seed
+  // both controller planes with the displayed window so a later 0xFC update
+  // cannot replay stale differences or leave duplicate selected rows.
+  setRamArea(bus, x, y, w, h);
+  writeWindowRam(bus, CMD_WRITE_RAM_BW, fb, x, y, w, h, /*invert=*/false);
+  writeWindowRam(bus, CMD_WRITE_RAM_RED, fb, x, y, w, h, /*invert=*/false);
 }
 
 void Ssd1677Driver::displayWindowDarkRedrive(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x,

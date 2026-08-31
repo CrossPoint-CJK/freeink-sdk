@@ -36,6 +36,7 @@ class SecureClient : public Client {
   // Connect and perform a TLS 1.3 handshake to host:port (uses the SNI host).
   int connect(IPAddress ip, uint16_t port) override;
   int connect(const char* host, uint16_t port) override;
+  int connectTls12(const char* host, uint16_t port);
 
   size_t write(uint8_t b) override;
   size_t write(const uint8_t* buf, size_t size) override;

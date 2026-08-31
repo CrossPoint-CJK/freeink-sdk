@@ -108,6 +108,9 @@ class SecureHttpClient {
   // seconds of latency plus the ECC/RSA heap spike on PSRAM-less boards.
   // setReuse(false) restores connection-per-request behavior.
   void setReuse(bool reuse) { _reuse = reuse; }
+  // Force TLS 1.2 for peers where TLS 1.3 record processing exceeds the
+  // available contiguous heap on small targets.
+  void setTls12Only(bool enabled) { _tls12Only = enabled; }
 
   // Parse the URL and reset per-request state. Returns false on a malformed
   // URL.
@@ -199,6 +202,7 @@ class SecureHttpClient {
     _location.reset();
     _contentLength = 0;
     _haveContentLength = false;
+    _haveContentRange = false;
     _bodyComplete = false;
     _callbackAborted = false;
     _aborted = false;
@@ -260,6 +264,18 @@ class SecureHttpClient {
         if (asciiEqualsIgnoreCase(line, "content-length")) {
           _contentLength = static_cast<size_t>(strtoul(value, nullptr, 10));
           _haveContentLength = true;
+        } else if (asciiEqualsIgnoreCase(line, "content-range")) {
+          unsigned long long rangeStart = 0;
+          unsigned long long rangeEnd = 0;
+          unsigned long long rangeTotal = 0;
+          if (sscanf(value, "bytes %llu-%llu/%llu", &rangeStart, &rangeEnd, &rangeTotal) == 3 &&
+              rangeStart <= SIZE_MAX && rangeEnd <= SIZE_MAX && rangeTotal <= SIZE_MAX && rangeStart <= rangeEnd &&
+              rangeEnd < rangeTotal) {
+            _contentRangeStart = static_cast<size_t>(rangeStart);
+            _contentRangeEnd = static_cast<size_t>(rangeEnd);
+            _contentRangeTotal = static_cast<size_t>(rangeTotal);
+            _haveContentRange = true;
+          }
         } else if (asciiEqualsIgnoreCase(line, "transfer-encoding")) {
           transferEncodingPresent = true;
           transferEncodingChunked = asciiContainsIgnoreCase(value, "chunked");
@@ -321,6 +337,13 @@ class SecureHttpClient {
   bool aborted() const { return _aborted; }
   bool hasContentLength() const { return _haveContentLength; }
   size_t getContentLength() const { return _contentLength; }
+  bool getContentRange(size_t& start, size_t& end, size_t& total) const {
+    if (!_haveContentRange) return false;
+    start = _contentRangeStart;
+    end = _contentRangeEnd;
+    total = _contentRangeTotal;
+    return true;
+  }
 
   const char* getHeader(const char* headerName) const {
     if (headerName && asciiEqualsIgnoreCase(headerName, "location") && _location) return _location.get();
@@ -446,7 +469,9 @@ class SecureHttpClient {
         _secure.setCACert(_rootCA);
       }
       _secure.setTimeout(_timeoutMs / 1000);
-      if (!_secure.connect(_host.c_str(), _port)) return false;
+      if (!(_tls12Only ? _secure.connectTls12(_host.c_str(), _port) : _secure.connect(_host.c_str(), _port))) {
+        return false;
+      }
       _conn = &_secure;
       _connHttps = true;
     } else {
@@ -639,6 +664,7 @@ class SecureHttpClient {
   uint16_t _connPort = 0;
   bool _connHttps = false;
   bool _reuse = true;
+  bool _tls12Only = false;
 
   std::string _scheme;
   std::string _host;
@@ -659,6 +685,10 @@ class SecureHttpClient {
   size_t _downloaded = 0;
   bool _reportProgress = false;
   bool _haveContentLength = false;
+  size_t _contentRangeStart = 0;
+  size_t _contentRangeEnd = 0;
+  size_t _contentRangeTotal = 0;
+  bool _haveContentRange = false;
   bool _bodyComplete = false;
   bool _callbackAborted = false;
   bool _aborted = false;

@@ -65,9 +65,9 @@ firmware  ─calls─▶  EInkDisplay  (alias of freeink::FreeInkDisplay, the fa
                           │ owns framebuffer + geometry, selects a driver at begin()
                           ▼
                     PanelDriver  (interface)
-              ┌───────────┼───────────────┬───────────────┐
-        Ssd1677Driver  Uc8253X3Driver  Ed2208M5Driver  Uc8253MurphyDriver
-         (X4/de-link)     (X3)            (M5)            (Murphy)
+              ┌───────────┼──────────────┬──────────────┬───────────────┐
+        Ssd1677Driver  Uc8253X3Driver  Uc8279Driver  Ed2208M5Driver
+       (X4/X4 Pro/S3)    (X3 legacy)     (X3 newer)    (PaperColor)
                           │  native controllers share
                           ▼
                        EpdBus  (SPI/GPIO framing, BUSY polarity, reset, mirror)
@@ -78,8 +78,9 @@ firmware  ─calls─▶  EInkDisplay  (alias of freeink::FreeInkDisplay, the fa
 
 - **`FreeInkDisplay`** (facade, exposed as `EInkDisplay`) owns the framebuffer(s)
   and geometry and delegates every panel operation to a `PanelDriver`. It
-  preserves the full public API, including the `FULL_REFRESH` / `HALF_REFRESH` /
-  `FAST_REFRESH` modes and the grayscale / anti-aliased dual-plane path
+  preserves the public API, including `FULL_REFRESH` / `HALF_REFRESH` /
+  `FAST_REFRESH` / `DARK_REDRIVE`, persistent output inversion, asynchronous
+  refresh, window updates, and the grayscale / anti-aliased dual-plane path
   (`copyGrayscaleBuffers` → `displayGrayBuffer`, `writeGrayscalePlaneStrip`).
 - **`PanelDriver`** — one implementation per controller, in its own file. Each
   driver owns its register sequences and cross-call state, and takes its
@@ -97,6 +98,31 @@ firmware  ─calls─▶  EInkDisplay  (alias of freeink::FreeInkDisplay, the fa
   sleep left gpio-held off — required before first display use on boards
   where SD shares the display SPI bus (`SDCardManager::begin()` does it
   itself).
+
+### Refresh, inversion, and asynchronous display
+
+`FreeInkDisplay` keeps framebuffer pixels in normal logical polarity. Persistent
+dark-mode output is enabled with `setInverted(true)` or `toggleInverted()`; the
+facade temporarily transforms data while sending it to the controller, then restores
+the host framebuffer. The first update after changing polarity is promoted when
+needed so a differential waveform never compares frames with opposite polarity.
+
+`DARK_REDRIVE` is a separate panel operation, not an alias for framebuffer
+inversion. It re-drives the panel's dark reference state so repeated updates do not
+let a dark background fade toward white. It is implemented by SSD1677 devices
+(X4, X4 Pro, de-link, and Sticky) and legacy UC8253 X3 units. Windowed
+DarkRedrive is available on SSD1677 through `displayWindowDarkRedrive()`; an
+inverted window request safely falls back to a full-screen DarkRedrive. Newer
+UC8279 X3 units do not currently advertise DarkRedrive support and continue to use
+their normal full/half/fast refresh paths.
+
+`displayBufferAsync()` starts a waveform and returns while supported panels refresh
+from controller RAM. In single-buffer builds, a lazily allocated shadow preserves
+the previous displayed frame; allocation failure falls back to a blocking refresh.
+Call `refreshBusy()` or `waitRefreshComplete()` before operations that must observe
+completion. `displayBufferAsyncNoShadow()` avoids the extra framebuffer only when
+the caller guarantees the framebuffer remains untouched and later rebuilds the
+controller baseline. Blocking display calls synchronize any pending async operation.
 
 ### Nothing device-specific is hardcoded in generic code
 
@@ -117,9 +143,10 @@ so the SD manager itself stays device-agnostic.
 
 | Device | MCU | Controller | Panel | FreeInk support |
 |---|---|---|---|---|
-| **Xteink X4** | ESP32-C3 | SSD1677 | 800×480 | B/W + 4-level grayscale |
-| **Xteink X3** | ESP32-C3 | UC8253 | 792×528 | B/W + 4-level grayscale; BQ27220 I²C battery gauge; shares the C3 binary with X4 |
-| **de-link** | ESP32-S3 | SSD1677 | 800×480 | B/W + grayscale, PWM frontlight, native 4-bit SDMMC SD |
+| **Xteink X4** | ESP32-C3 | SSD1677 | 800×480 | B/W + 4-level grayscale; DarkRedrive and window DarkRedrive |
+| **Xteink X3** | ESP32-C3 | UC8253 or UC8279d | 792×528 | B/W + 4-level grayscale; runtime controller detection; DarkRedrive on UC8253, normal refresh modes on UC8279; BQ27220 I²C battery gauge |
+| **Xteink X4 Pro** | ESP32-S3 | SSD1677 | 800×480 | B/W + 4-level grayscale; DarkRedrive; GT911 touch/home key; warm/cold frontlight; active-low display power |
+| **de-link** | ESP32-S3 | SSD1677 | 800×480 | B/W + grayscale, DarkRedrive, PWM frontlight, native 4-bit SDMMC SD |
 | **M5Stack PaperColor** | ESP32-S3 | ED2208 | 400×600 Spectra-6 color | native interrupted-refresh driver, optional M5GFX backend, built-in speaker (ES8311 codec + AW8737A amp), 2x RGB LEDs |
 | **Murphy M3** | ESP32-S3 | UC8253 | 240×416 | B/W (90°-rotated framebuffer, full/fast LUTs), CHSC6x touch, PWM frontlight |
 | **LilyGo T5 S3** | ESP32-S3 | ED047TC1 (raw parallel) | 960×540 16-gray | LovyanGFX EPD driver with 16-gray, GT911 touch, PWM backlight, BQ27220/BQ25896 I²C battery |
@@ -127,19 +154,19 @@ so the SD manager itself stays device-agnostic.
 | **Sticky** (Upcoming Device) | ESP32-S3 | SSD1677 | 3.97" 800×480 B/W | reuses the SSD1677 driver (X4-class), GT911 touch, PDM microphone (Microphone lib), BQ27220 I²C battery gauge, PCF8563 RTC + SHT40 temp/humidity + LSM6DS3TR-C IMU (Rtc / EnvironmentSensor / Imu libs), SPI MicroSD (shares the display bus), LEDC buzzer (Buzzer lib); orientation/SD-sharing pending hardware validation |
 
 X3 and X4 share the ESP32-C3 and a pinout, so **one firmware binary drives both**:
-it carries both board profiles (`XTEINK_X4` and `XTEINK_X3`) and picks one at
-runtime via `setDisplayX3()`, which swaps the active profile and driver. The
+it carries the X4 profile plus UC8253 and UC8279 variants of the X3 profile. The
 `XteinkDetect` library (`libs/hardware/XteinkDetect`) supplies the canonical
-detection: `freeink::selectXteinkDevice()` runs an I²C fingerprint of the
-X3-only peripherals (BQ27220 gauge, DS3231 RTC, QMI8658 IMU on SDA20/SCL0),
-calls `BoardConfig::selectDevice()` for the match, and returns whether an X3 was
-found so the caller can `display.setDisplayX3()`. Call it before
-`SDCardManager::begin()` and `FreeInkDisplay::begin()` so both read the right
-profile. In builds without an Xteink profile the helpers compile to no-ops that
-return false without touching any pins, so an unconditional call is safe on
-every device. Devices on a different MCU build their own binary, selected with a
-`-DFREEINK_DEVICE_*` flag. A build targets exactly one of the three MCU families — ESP32-C3 (X3/X4),
-ESP32-S3 (de-link/PaperColor/Murphy/LilyGo/Sticky), or classic ESP32 (M5Paper);
+selection flow: `freeink::selectXteinkDevice()` fingerprints X3-only I²C
+peripherals, probes the display controller, selects the matching board profile, and
+returns whether the device is an X3 so the caller can invoke `display.setDisplayX3()`.
+Call it before `SDCardManager::begin()` and `FreeInkDisplay::begin()` so storage and
+display use the selected profile and driver. In builds without an Xteink profile, the
+helpers compile to no-ops that return false without touching pins, so an unconditional
+call is safe on every device.
+Devices on a different MCU build their own binary, selected with a
+`-DFREEINK_DEVICE_*` flag. A build targets exactly one of the three MCU families —
+ESP32-C3 (X3/X4), ESP32-S3 (X4 Pro/de-link/PaperColor/Murphy/LilyGo/Sticky), or
+classic ESP32 (M5Paper);
 `BoardConfig` rejects mixing families at compile time.
 
 Every SDK library compiles on ESP32-C3, ESP32-S3, and the classic ESP32.
@@ -200,6 +227,12 @@ wasTouchReleased/getTouchPoint`; it delivers coordinates raw-panel-oriented and 
 app owns rotation. The GT911 boards set their `TouchConfig` in the board profile
 (e.g. `BoardConfig::LILYGO_T5_PRO_GT911`).
 
+For GPIO buttons, `beginAsync()` starts a background polling task and returns `false`
+if either event queue or the task cannot be created. Presses and releases use
+separate bounded queues, drained with `popPress()` and `popRelease()`, so a complete
+click remains observable while the application is blocked by an e-paper refresh. Do
+not call synchronous `update()` while async polling owns the edge state.
+
 ## Build composition — devices × capabilities
 
 A build is composed along two axes.
@@ -212,7 +245,8 @@ MCU (a C3-vs-S3 mix is a compile error):
 | Pass | Result |
 |---|---|
 | `-DFREEINK_DEVICE_X4` | X4 only — links just SSD1677 (tightest) |
-| `-DFREEINK_DEVICE_X3 -DFREEINK_DEVICE_X4` | X3 **and** X4 in one C3 binary, runtime-selected via `setDisplayX3()` |
+| `-DFREEINK_DEVICE_X3 -DFREEINK_DEVICE_X4` | X3 (UC8253 or UC8279) **and** X4 in one C3 binary, selected at runtime |
+| `-DFREEINK_DEVICE_X4PRO` | X4 Pro only — S3, SSD1677 + GT911 touch/home key + dual-channel frontlight |
 | `-DFREEINK_DEVICE_DELINK` | de-link (S3, SSD1677 + frontlight) |
 | `-DFREEINK_DEVICE_M5` | M5 PaperColor (S3, ED2208 + color) |
 | `-DFREEINK_DEVICE_MURPHY` | Murphy M3 (S3, UC8253 + touch + frontlight) |
@@ -272,22 +306,35 @@ other device — but any DRAM-tight build (e.g. a feature-heavy LilyGo T5 S3, sa
 63 KB) can opt in with `-DFREEINK_FB_PSRAM=1` without code changes. The build needs
 PSRAM enabled (`-DBOARD_HAS_PSRAM`).
 
-## Networking — TLS 1.3 (`SecureNet`)
+## Networking — TLS 1.3 and low-memory HTTP (`SecureNet`)
 
 The precompiled mbedTLS in the ESP-IDF/pioarduino package ships TLS 1.3 as empty
 stubs, so `WiFiClientSecure` / `esp_http_client` cannot reach TLS-1.3-only servers
 (e.g. KOSync at `kosync.ak-team.com:3042` — handshake fails with `-0x7780`). A
-`-D` flag can't change a precompiled `.a`, and a from-source ESP-IDF rebuild is a
+`-D` flag cannot change a precompiled `.a`, and a from-source ESP-IDF rebuild is a
 heavier path. `SecureNet` brings its own TLS stack — **wolfSSL compiled from
-source** — which supports TLS 1.3 + PSA and bypasses system mbedTLS entirely:
+source** — and bypasses system mbedTLS:
 
-- `freeink::SecureClient` — an Arduino `Client` doing TLS 1.3 over `WiFiClient`.
-- `freeink::SecureHttpClient` — an `HTTPClient`-compatible shim so existing call
-  sites switch with minimal churn.
+- `freeink::SecureClient` is an Arduino `Client` with TLS 1.3, an explicit
+  `connectTls12()` path, negotiated maximum-fragment support, and read handling that
+  continues draining decrypted bytes after the TCP peer closes.
+- `freeink::SecureHttpClient` is an `HTTPClient`-compatible shim with redirects,
+  streamed response callbacks, progress reporting, fixed-length and chunked bodies,
+  and parsed `Content-Range` metadata.
+- Response parsing uses bounded line buffers and drains overlong lines before reading
+  the next header. Truncated headers are ignored, so framing, redirect, range, and
+  connection decisions never trust partial values.
+- Up to 64 response headers are retained in receive order. `getHeader()` performs a
+  case-insensitive lookup, while `getHeaders()` preserves order and duplicate fields
+  such as multiple `Set-Cookie` lines.
+- `setTls12Only(true)` selects TLS 1.2 for endpoints whose TLS 1.3 record processing
+  would exceed the contiguous heap available on small targets.
 
-Opt-in: `-DFREEINK_NET_WOLFSSL=1` plus a wolfSSL source `lib_dep`. With the flag
-off it compiles to an inert no-op, so the rest of the SDK builds without wolfSSL.
-
+Opt in with `-DFREEINK_NET_WOLFSSL=1` plus a wolfSSL source `lib_dep`. With the flag
+off, SecureNet compiles to inert no-op implementations so the rest of the SDK builds
+without wolfSSL. These safeguards bound parser buffers, but retained header names and
+values still use dynamic storage; callers handling untrusted servers should keep
+response headers small and release response objects promptly.
 ## UI framework (`FreeInkUI`)
 
 `libs/ui/FreeInkUI` is a memory-bounded, immediate-mode UI layer for e-paper:

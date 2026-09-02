@@ -18,7 +18,7 @@
 
 namespace freeink {
 
-enum class RefreshMode : uint8_t { Full, Half, Fast };
+enum class RefreshMode : uint8_t { Full, Half, Fast, DarkRedrive };
 enum class GrayPlane : uint8_t { Lsb, Msb };
 
 struct PanelGeometry {
@@ -53,6 +53,16 @@ class PanelDriver {
   virtual void displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y, uint16_t w,
                              uint16_t h, bool turnOff) {
     display(bus, fb, prev, RefreshMode::Fast, turnOff);
+  }
+  virtual bool supportsDarkRedrive() const { return false; }
+  virtual bool supportsWindowDarkRedrive() const { return false; }
+  virtual void displayWindowDarkRedrive(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y,
+                                         uint16_t w, uint16_t h, bool turnOff) {
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+    if (supportsDarkRedrive()) display(bus, fb, prev, RefreshMode::DarkRedrive, turnOff);
   }
 
   // True when displayStart() defers (returns true) rather than completing

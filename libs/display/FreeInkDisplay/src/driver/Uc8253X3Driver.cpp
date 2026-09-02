@@ -159,18 +159,25 @@ void Uc8253X3Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev
 
 bool Uc8253X3Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
   (void)prev;
-  if (!_isScreenOn && !turnOff) {
+  const bool darkRedrive = mode == RefreshMode::DarkRedrive;
+  if (!_isScreenOn && !turnOff && !darkRedrive) {
     mode = RefreshMode::Half;  // wake transition gets a stronger waveform
   }
-  if (_inGrayscaleMode) {
+  if (_inGrayscaleMode && !darkRedrive) {
     grayscaleRevert(bus, fb);
+  } else if (darkRedrive) {
+    _inGrayscaleMode = false;
   }
 
-  const bool fastMode = (mode == RefreshMode::Fast);
-  const bool halfMode = (mode == RefreshMode::Half);
+  const bool fastMode = mode == RefreshMode::Fast || darkRedrive;
+  const bool halfMode = mode == RefreshMode::Half;
+  const bool fullMode = mode == RefreshMode::Full;
   const bool forcedFullSync = _forceFullSyncNext;
+  // Dark redrive overwrites DTM1 with the inverse target before refreshing, so
+  // it is self-contained even after wake or before the normal diff baseline has
+  // been seeded. Do not replace it with HALF merely because DTM1 was unsynced.
   const bool doFullSync =
-      (!fastMode && !halfMode) || !_redRamSynced || _initialFullSyncsRemaining > 0 || forcedFullSync;
+      !darkRedrive && (fullMode || !_redRamSynced || _initialFullSyncsRemaining > 0 || forcedFullSync);
   const bool doHalfSync = halfMode && !doFullSync;
   _grayState.lastBaseWasPartial = !doFullSync;
 
@@ -185,9 +192,14 @@ bool Uc8253X3Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
     loadBankCdi(bus, 0xA9, 0x07, _cfg.half);
     bus.sendPlaneFlipped(CMD_DTM2, fb, _h, _wb);
   } else {
-    // _fast turbo differential; DTM1 retains the previous frame.
+    // _fast turbo differential; DTM1 retains the previous frame except for
+    // DARK_REDRIVE, which temporarily holds the inverted target.
     loadBankCdi(bus, 0x29, 0x07, _cfg.fast);
     bus.sendPlaneFlipped(CMD_DTM2, fb, _h, _wb);
+    if (darkRedrive) {
+      bus.sendPlaneFlipped(CMD_DTM1, fb, _h, _wb, true);
+      bus.cmd(CMD_DATA_STOP);
+    }
   }
 
   // doFullSync re-powers the charge pump even if already on (higher current).
@@ -209,7 +221,12 @@ bool Uc8253X3Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t*
   _pendingTurnOff = turnOff;
   _pendingDoFullSync = doFullSync;
   _pendingFastMode = fastMode;
+  _pendingDarkRedrive = darkRedrive;
   _pendingRefresh = true;
+  if (darkRedrive) {
+    displayFinish(bus, fb);
+    return false;
+  }
   return true;
 }
 
@@ -219,11 +236,29 @@ void Uc8253X3Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
   const bool turnOff = _pendingTurnOff;
   const bool doFullSync = _pendingDoFullSync;
   const bool fastMode = _pendingFastMode;
+  const bool darkRedrive = _pendingDarkRedrive;
+  _pendingDarkRedrive = false;
 
   // ISR-backed wait: displayStart() already confirmed BUSY dropped LOW, so the
   // waveform is running and waitRefreshComplete() will wake on the exact
   // completion edge rather than polling at 1 ms granularity.
   bus.waitRefreshComplete(" X3_DRF");
+
+  if (darkRedrive) {
+    bus.sendPlaneFlipped(CMD_DTM1, fb, _h, _wb);
+    bus.cmd(CMD_DATA_STOP);
+    _grayState.lsbValid = false;
+    _redRamSynced = true;
+    _forceFullSyncNext = false;
+    _forcedConditionPassesNext = 0;
+    if (turnOff) {
+      bus.cmd(CMD_POWER_OFF);
+      bus.waitBusy(" X3_POF");
+      _isScreenOn = false;
+    }
+    return;
+  }
+
   if (turnOff) {
     bus.cmd(CMD_POWER_OFF);
     bus.waitBusy(" X3_POF");

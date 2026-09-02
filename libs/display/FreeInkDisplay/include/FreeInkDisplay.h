@@ -28,7 +28,7 @@ class FreeInkDisplay {
   ~FreeInkDisplay() = default;
 
   // Refresh modes (public contract — full / balanced-half / fast).
-  enum RefreshMode { FULL_REFRESH, HALF_REFRESH, FAST_REFRESH };
+  enum RefreshMode { FULL_REFRESH, HALF_REFRESH, FAST_REFRESH, DARK_REDRIVE };
 
   // Select panel geometry/controller before begin().
   void setDisplayX3();
@@ -65,8 +65,10 @@ class FreeInkDisplay {
 
   // Frame buffer operations
   void clearScreen(uint8_t color = 0xFF) const;
-  void drawImage(const uint8_t* imageData, uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool fromProgmem = false) const;
-  void drawImageTransparent(const uint8_t* imageData, uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool fromProgmem = false) const;
+  void drawImage(const uint8_t* imageData, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                 bool fromProgmem = false) const;
+  void drawImageTransparent(const uint8_t* imageData, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                            bool fromProgmem = false) const;
   // Persistent black/white output inversion. Framebuffers remain in their
   // normal logical colors, so callers keep drawing exactly as before; the
   // facade transforms frames only while sending them to the panel. The first
@@ -120,7 +122,7 @@ class FreeInkDisplay {
   // one extra frame buffer (lazily heap-allocated) holding the last-displayed
   // frame as the differential baseline; if that allocation fails it falls
   // back to the blocking path.
-  void displayBufferAsync(RefreshMode mode = FAST_REFRESH);
+  void displayBufferAsync(RefreshMode mode = FAST_REFRESH, bool turnOffScreen = false);
   // Async refresh without the single-buffer shadow (no extra RAM). The caller
   // promises (a) not to touch the framebuffer until the refresh completes
   // (waitRefreshComplete() / refreshBusy()==false / any blocking call), and
@@ -138,6 +140,10 @@ class FreeInkDisplay {
     finishDisplayAsync();
     syncPendingAsync();
   }
+  // Release the lazily allocated single-buffer async baseline while keeping
+  // the primary framebuffer available. Waits for any pending refresh first
+  // and seeds the displayed shadow into controller RAM before freeing it.
+  void releaseAsyncShadow();
   // True when the active driver's displayAsync() genuinely returns while the
   // panel refreshes; false where it falls back to a blocking refresh. Callers
   // can skip overlap scaffolding (e.g. whole-plane grayscale buffers) when
@@ -215,6 +221,7 @@ class FreeInkDisplay {
 
   // EXPERIMENTAL: Windowed update - display only a rectangular region
   void displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen = false);
+  void displayWindowDarkRedrive(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen = false);
   void displayGrayBuffer(bool turnOffScreen = false, const unsigned char* lut = nullptr, bool factoryMode = false);
 
   void refreshDisplay(RefreshMode mode = FAST_REFRESH, bool turnOffScreen = false);
@@ -355,9 +362,10 @@ class FreeInkDisplay {
 
   // Async refresh state: pending flag + (single-buffer mode) a lazily
   // allocated shadow of the last-displayed frame, used as the differential
-  // baseline while the app redraws the live framebuffer. _shadowValid drops
-  // whenever a blocking display path runs (the controller RAM then holds the
-  // baseline again).
+  // baseline while the app redraws the live framebuffer. Window refreshes use
+  // and patch this same shadow so an async full frame can safely transition to
+  // low-latency partial updates. _shadowValid drops whenever a blocking full
+  // display path runs (the controller RAM then holds the baseline again).
   // One pending flag for every deferred refresh (X4 async fire, X3 split);
   // drained by syncPendingAsync() through the driver's displayFinish().
   bool _refreshPending = false;

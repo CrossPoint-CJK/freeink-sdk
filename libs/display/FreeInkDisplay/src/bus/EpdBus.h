@@ -101,7 +101,8 @@ class EpdBus {
   // Send `ramCmd` then `plane` Y-flipped (gate order, bottom row first) as ONE
   // CS-low data burst — required by UC8253 DTM writes which must not toggle CS
   // mid-stream. (cmd uses its own CS pulse, matching the OEM sequence.)
-  void sendPlaneFlipped(uint8_t ramCmd, const uint8_t* plane, uint16_t height, uint16_t widthBytes);
+  void sendPlaneFlipped(uint8_t ramCmd, const uint8_t* plane, uint16_t height, uint16_t widthBytes,
+                        bool invert = false);
 
   // Send `ramCmd` then fill an entire RAM plane with `fillByte` (height rows of
   // widthBytes), as one CS-low burst. No framebuffer touched.

@@ -156,12 +156,15 @@ public:
   //
   // When async polling is active the app must NOT call update()/wasPressed()
   // itself; the task owns the edge state. Drain with popPress() instead.
-  void beginAsync(uint8_t taskPriority = 2, uint32_t pollMs = 15,
-                  uint8_t queueLen = 32);
+  bool beginAsync(uint8_t taskPriority = 2, uint32_t pollMs = 15, uint8_t queueLen = 32);
 
   // Pop the next latched button index (BTN_*) into `button`. Returns false when
   // no press is pending (or async polling was never started).
   bool popPress(uint8_t &button);
+
+  // Pop the next latched button release index (BTN_*). Releases are queued
+  // separately so a complete click remains observable while the app loop is blocked.
+  bool popRelease(uint8_t& button);
 
   // Pop the next latched touch tap (normalized 0..1 panel-native coordinates,
   // same frame as wasTouchTap). The async task queues every completed tap, so
@@ -197,6 +200,7 @@ private:
   static ButtonHook s_buttonHook;
 
   QueueHandle_t _asyncQueue = nullptr;
+  QueueHandle_t _asyncReleaseQueue = nullptr;
   QueueHandle_t _asyncTapQueue = nullptr;
   QueueHandle_t _asyncSwipeQueue = nullptr;
   TaskHandle_t _asyncTask = nullptr;

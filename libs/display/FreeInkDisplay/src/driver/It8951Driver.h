@@ -34,10 +34,9 @@ struct It8951Config {
   uint8_t fullMode;   // clearing refresh (GC16 = 2). Used for Full/Half, wake from
                       // standby, and the periodic ghost-clear below.
   uint8_t fastMode;   // B/W page turns (DU = 1, 2-level differential).
-  uint8_t grayMode;   // anti-aliased grayscale pages (DU4 = 7, 4-level differential
-                      // direct update — no full-area flash; mode 6 is A2 despite
-                      // M5EPD_Driver.h swapping those enum names). GC16 (2) is
-                      // available for a full grayscale refresh.
+  uint8_t grayMode;   // anti-aliased grayscale pages. DU4 (6) is a 4-level DIRECT
+                      // update: differential, so only changed pixels (the AA glyph
+                      // edges) move — no flash. GC16 (2) would drive every pixel.
   uint16_t ghostClearInterval;  // promote a differential (DU/DU4) refresh to a GC16
                                 // ghost-clear every N partials (0 = never). Keeps
                                 // DU/DU4 residue from accumulating across menu and
@@ -49,7 +48,6 @@ const It8951Config& it8951DefaultConfig();
 
 class It8951Driver : public PanelDriver {
  public:
-  const char* controllerName() const override { return "IT8951"; }
   explicit It8951Driver(const It8951Config& cfg = it8951DefaultConfig());
 
   uint32_t spiHz() const override { return 0; }                                    // owns its own SPI
@@ -65,10 +63,7 @@ class It8951Driver : public PanelDriver {
   // Strip support is advertised so the consumer keeps the B/W frame intact and
   // hands displayGray() the true base buffer (the no-strip fallback overwrites the
   // framebuffer with the MSB plane, which would paint a near-black, inverted page).
-  GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const override {
-    if (mode != GrayscaleMode::Overlay) return {};
-    return {GrayscaleEncoding::OverlayMasks, GrayscaleBase::Separate, true, false, false};
-  }
+  bool supportsStripGrayscale() const override { return true; }
   void copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) override;
   void copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) override;
   void writeGrayscalePlaneStrip(EpdBus& bus, GrayPlane plane, const uint8_t* rows, uint16_t yStart,
@@ -121,10 +116,6 @@ class It8951Driver : public PanelDriver {
   // B/W pass on a clearing page.
   uint16_t _partialsSinceClear = 0;
   bool _lastClear = true;
-  // begin() power-cycles the rail and INIT-wipes the glass, so there is no
-  // retained frame for a differential first paint (the consumer's seamless
-  // fast-wake assumes one). Promote the first content refresh to GC16.
-  bool _firstPaintPending = true;
 
   // Buffered grayscale planes (PSRAM, _fbWb*_fbH each), combined with the B/W base
   // in displayGray(). Allocated in begin().

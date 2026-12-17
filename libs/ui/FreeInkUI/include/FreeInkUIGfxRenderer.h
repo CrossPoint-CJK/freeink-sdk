@@ -23,6 +23,8 @@
 
 #include <algorithm>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace freeink {
@@ -33,11 +35,37 @@ class GfxRendererTarget final : public DrawTarget {
   static constexpr FontId FONT_SMALL = 0;
   static constexpr FontId FONT_BODY = 1;
   static constexpr FontId FONT_TITLE = 2;
-  static constexpr size_t FONT_SLOTS = 3;
+  // Status/label chrome (header battery percent, clock). Follows FONT_SMALL
+  // unless bound explicitly, so apps whose FONT_SMALL scales with the UI can
+  // pin chrome to a fixed size without touching list subtitles.
+  static constexpr FontId FONT_LABEL = 3;
+  // Optional fixed Noto Sans sizes. Slots 0-3 retain their existing IDs.
+  static constexpr FontId FONT_NOTOSANS_12 = 4;
+  static constexpr FontId FONT_NOTOSANS_14 = 5;
+  static constexpr FontId FONT_NOTOSANS_16 = 6;
+  static constexpr FontId FONT_NOTOSANS_18 = 7;
+  static constexpr size_t FONT_SLOTS = 8;
 
-  explicit GfxRendererTarget(const GfxRenderer& renderer) : renderer(renderer) {
+  explicit GfxRendererTarget(const GfxRenderer& renderer, const bool hasTouch = false)
+      : renderer(renderer), hasTouch_(hasTouch) {
     for (size_t i = 0; i < FONT_SLOTS; ++i) fonts[i] = 0;
   }
+
+  Rect clipRect() const override { return clip_; }
+  bool setClipRect(Rect rect) override {
+    if (!trySetClip(renderer, rect, 0)) return false;
+    clip_ = rect;
+    return true;
+  }
+
+  template <typename R>
+  static auto trySetClip(const R& r, Rect rect, int)
+      -> decltype(r.setClipRect(rect.x, rect.y, rect.width, rect.height), true) {
+    r.setClipRect(rect.x, rect.y, rect.width, rect.height);
+    return true;
+  }
+  template <typename R>
+  static bool trySetClip(const R&, Rect, long) { return false; }
 
   void setFont(const FontId slot, const int gfxFontId) {
     if (slot < FONT_SLOTS) fonts[slot] = gfxFontId;
@@ -53,6 +81,15 @@ class GfxRendererTarget final : public DrawTarget {
     // FreeInkUI components and the firmware's own tap path map taps identically.
     device.touchOrientation = touchOrientationFor(device.orientation);
     device.hasButtons = true;
+    device.hasTouch = hasTouch_;
+    // Board viewable insets (bezel / rounded-corner clearance), oriented to the
+    // current rotation, become the fui safe area — so every fui screen's body,
+    // list, and popups lay out inside the bezel automatically. Zero on
+    // rectangular panels. Insets order is {top, right, bottom, left}.
+    int viTop = 0, viRight = 0, viBottom = 0, viLeft = 0;
+    renderer.getOrientedViewableTRBL(&viTop, &viRight, &viBottom, &viLeft);
+    device.safeArea = Insets{static_cast<int16_t>(viTop), static_cast<int16_t>(viRight),
+                             static_cast<int16_t>(viBottom), static_cast<int16_t>(viLeft)};
     return device;
   }
 
@@ -65,6 +102,28 @@ class GfxRendererTarget final : public DrawTarget {
 
   int16_t lineHeight(const FontId font) const override {
     return static_cast<int16_t>(renderer.getLineHeight(gfxFont(font)));
+  }
+
+  // Ink from glyph metrics: drawText puts the baseline `ascender` below the
+  // line top, and a glyph's ink starts `top` above the baseline.
+  // ponytail: ASCII only (status labels, clocks); other text keeps the line box.
+  Rect inkBounds(const FontId font, const char* text, const TextStyle style) const override {
+    const Rect lineBox = DrawTarget::inkBounds(font, text, style);
+    const int fontId = gfxFont(font);
+    const auto it = renderer.getFontMap().find(fontId);
+    if (!text || it == renderer.getFontMap().end()) return lineBox;
+    const int ascender = renderer.getFontAscenderSize(fontId);
+    int top = lineBox.height;
+    int bottom = 0;
+    for (const char* p = text; *p; ++p) {
+      if (static_cast<unsigned char>(*p) >= 0x80) return lineBox;
+      const auto glyph = it->second.getGlyph(static_cast<uint32_t>(*p), fontStyle(style));
+      if (!glyph || glyph->height <= 0) continue;
+      top = std::min(top, ascender - static_cast<int>(glyph->top));
+      bottom = std::max(bottom, ascender - static_cast<int>(glyph->top) + static_cast<int>(glyph->height));
+    }
+    if (top >= bottom) return lineBox;
+    return Rect{0, static_cast<int16_t>(top), lineBox.width, static_cast<int16_t>(bottom - top)};
   }
 
   void fill(const Rect rect, const Paint paint, const uint8_t radius = 0,
@@ -101,6 +160,17 @@ class GfxRendererTarget final : public DrawTarget {
   void stroke(const Rect rect, const Paint paint, const uint8_t width, const uint8_t radius = 0,
               const uint8_t corners = CornersAll) override {
     if (rect.empty() || width == 0 || paint.kind == PaintKind::None) return;
+    if (paint.kind == PaintKind::Dither && radius == 0) {
+      // Square dithered border as four edge bands; drawRect() is 1-bit only.
+      const int inner = rect.height > 2 * width ? rect.height - 2 * width : 0;
+      renderer.fillRectDither(rect.x, rect.y, rect.width, width, gfxColor(paint.color));
+      renderer.fillRectDither(rect.x, rect.y + rect.height - width, rect.width, width, gfxColor(paint.color));
+      if (inner > 0) {
+        renderer.fillRectDither(rect.x, rect.y + width, width, inner, gfxColor(paint.color));
+        renderer.fillRectDither(rect.x + rect.width - width, rect.y + width, width, inner, gfxColor(paint.color));
+      }
+      return;
+    }
     const bool black = paint.color != Color::White;
     if (radius > 0) {
       if (corners == CornersAll) {
@@ -127,11 +197,51 @@ class GfxRendererTarget final : public DrawTarget {
     renderer.fillPolygon(xs, ys, 3, paint.color != Color::White);
   }
 
+  // Dithered (gray) text needs GfxRenderer::drawTextDither /
+  // drawTextRotated90CWDither. Firmwares that predate them still compile:
+  // each helper's method-calling overload only instantiates when the renderer
+  // has the method (the int/long parameter breaks the tie in its favor);
+  // otherwise the fallback overload wins, returns false, and the caller draws
+  // solid ink -- the old collapse-to-black behavior. The renderer type must
+  // arrive as a template parameter so the lookup is dependent; naming
+  // GfxRenderer directly would hard-require the newer API again.
+  template <typename R>
+  static auto tryDrawTextDither(const R& r, const int fontId, const int x, const int y, const char* line,
+                                const ::Color color, const EpdFontFamily::Style st, int)
+      -> decltype(r.drawTextDither(fontId, x, y, line, color, st), true) {
+    r.drawTextDither(fontId, x, y, line, color, st);
+    return true;
+  }
+  template <typename R>
+  static bool tryDrawTextDither(const R&, int, int, int, const char*, ::Color, EpdFontFamily::Style, long) {
+    return false;
+  }
+  template <typename R>
+  static auto tryDrawTextRotatedDither(const R& r, const int fontId, const int x, const int y, const char* line,
+                                       const ::Color color, const EpdFontFamily::Style st, int)
+      -> decltype(r.drawTextRotated90CWDither(fontId, x, y, line, color, st), true) {
+    r.drawTextRotated90CWDither(fontId, x, y, line, color, st);
+    return true;
+  }
+  template <typename R>
+  static bool tryDrawTextRotatedDither(const R&, int, int, int, const char*, ::Color, EpdFontFamily::Style, long) {
+    return false;
+  }
+
   void text(const Rect rect, const char* text, const TextStyle style) override {
     if (!text || rect.empty()) return;
     const int fontId = gfxFont(style.font);
     const EpdFontFamily::Style epdStyle = fontStyle(style);
-    const bool black = !style.inverted && style.color != Color::White;
+    // A solid foreground maps to the legacy 1-bit `black` flag; a dithered
+    // foreground (a disabled row's dither(LightGray)) is passed through to the
+    // renderer's dithered text path so it renders gray instead of solid black.
+    // `inverted` marks paper-colored text (textStyleWithForeground sets it
+    // alongside a White color for labels on filled elements); honor it as
+    // "draw paper", NOT as a color flip -- flipping the White-and-inverted
+    // pair lands back on black and paints filled tiles' labels invisible.
+    const Color inkColor = style.inverted ? Color::White : style.color;
+    const bool black = inkColor == Color::Black;
+    const bool dithered = inkColor != Color::Black && inkColor != Color::White;
     const int lh = renderer.getLineHeight(fontId);
     const uint8_t maxLines = style.maxLines > 0 ? style.maxLines : 1;
 
@@ -148,24 +258,64 @@ class GfxRendererTarget final : public DrawTarget {
         if (style.align == TextAlign::Center) y = rect.y + (rect.height + textLen) / 2;
         if (style.align == TextAlign::Right) y = rect.bottom();
         const int x = rect.x + std::max(0, (rect.width - lh) / 2);
-        renderer.drawTextRotated90CW(fontId, x, y, textLine.c_str(), black, epdStyle);
+        if (dithered && tryDrawTextRotatedDither(renderer, fontId, x, y, textLine.c_str(), gfxColor(inkColor),
+                                                 epdStyle, 0)) {
+          return;
+        }
+        renderer.drawTextRotated90CW(fontId, x, y, textLine.c_str(), black || dithered, epdStyle);
         return;
       }
     }
 
-    const auto drawAligned = [&](const std::string& textLine, const int y) {
+    const auto drawAligned = [&](const char* textLine, const int y) {
       int x = rect.x;
+      int drawY = y;
       if (style.align != TextAlign::Left) {
-        const int textW = renderer.getTextWidth(fontId, textLine.c_str(), epdStyle);
+        const int textW = renderer.getTextWidth(fontId, textLine, epdStyle);
         x = style.align == TextAlign::Center ? rect.x + (rect.width - textW) / 2 : rect.x + rect.width - textW;
         if (x < rect.x) x = rect.x;
       }
-      renderer.drawText(fontId, x, y, textLine.c_str(), black, epdStyle);
+      // Single digits need ink centering: getTextWidth includes the left
+      // bearing, while drawText adds it again to the pen origin. Line-box
+      // centering also leaves the numeral low when the font has tall ascenders.
+      if (style.align == TextAlign::Center && textLine[0] >= '0' && textLine[0] <= '9' && textLine[1] == '\0' &&
+          (epdStyle & (EpdFontFamily::SUP | EpdFontFamily::SUB)) == 0) {
+        const auto& fonts = renderer.getFontMap();
+        const auto font = fonts.find(fontId);
+        // `auto` and a scoped if, rather than naming the type and comparing a ternary against
+        // nullptr, so this compiles whatever getGlyph() returns. Some consumers hand back a
+        // `const EpdGlyph*`; others a resolved value type, because a font may store its glyph
+        // records in more than one shape and no single pointer can then serve them all. Both
+        // spellings are testable for presence and read their metrics through `->`.
+        if (font != fonts.end()) {
+          const auto glyph = font->second.getGlyph(static_cast<uint32_t>(textLine[0]), epdStyle);
+          if (glyph && glyph->width > 0 && glyph->height > 0 && glyph->width <= rect.width &&
+              glyph->height <= rect.height) {
+            x = rect.x + (rect.width - glyph->width) / 2 - glyph->left;
+            drawY = rect.y + (rect.height - glyph->height) / 2 + glyph->top - renderer.getFontAscenderSize(fontId);
+          }
+        }
+      }
+      if (dithered && tryDrawTextDither(renderer, fontId, x, drawY, textLine, gfxColor(inkColor), epdStyle, 0)) {
+        return;
+      }
+      renderer.drawText(fontId, x, drawY, textLine, black || dithered, epdStyle);
     };
+
+    // Fast path for the common case: text that already fits on one line draws
+    // straight from the caller's buffer after a single measure — no truncation
+    // string, and for maxLines > 1 no word-splitting wrap walk (whose per-word
+    // re-measures made every wrapped-capable label pay for wrapping it never
+    // needed). Matters on e-paper list screens that rebuild every row per
+    // repaint.
+    if (renderer.getTextWidth(fontId, text, epdStyle) <= rect.width) {
+      drawAligned(text, rect.y + std::max(0, (rect.height - lh) / 2));
+      return;
+    }
 
     if (maxLines == 1) {
       const std::string textLine = renderer.truncatedText(fontId, text, rect.width, epdStyle);
-      drawAligned(textLine, rect.y + std::max(0, (rect.height - lh) / 2));
+      drawAligned(textLine.c_str(), rect.y + std::max(0, (rect.height - lh) / 2));
       return;
     }
 
@@ -173,7 +323,7 @@ class GfxRendererTarget final : public DrawTarget {
     const int blockH = static_cast<int>(lines.size()) * lh;
     int y = rect.y + std::max(0, (rect.height - blockH) / 2);
     for (const auto& textLine : lines) {
-      drawAligned(textLine, y);
+      drawAligned(textLine.c_str(), y);
       y += lh;
     }
   }
@@ -199,10 +349,16 @@ class GfxRendererTarget final : public DrawTarget {
   }
 
  private:
+  Rect clip_{0, 0, 32767, 32767};
   const GfxRenderer& renderer;
+  bool hasTouch_ = false;
   int fonts[FONT_SLOTS];
 
-  int gfxFont(const FontId slot) const { return slot < FONT_SLOTS ? fonts[slot] : fonts[FONT_BODY]; }
+  int gfxFont(const FontId slot) const {
+    // FONT_LABEL follows FONT_SMALL until an app binds it explicitly.
+    if (slot == FONT_LABEL && fonts[FONT_LABEL] == 0) return fonts[FONT_SMALL];
+    return slot < FONT_SLOTS ? fonts[slot] : fonts[FONT_BODY];
+  }
 
   // FreeInkUI colors map onto GfxRenderer's Bayer dither levels.
   static ::Color gfxColor(const Color color) {
@@ -238,6 +394,7 @@ class GfxRendererFrame {
     target.setFont(GfxRendererTarget::FONT_SMALL, smallFontId);
     target.setFont(GfxRendererTarget::FONT_BODY, bodyFontId);
     target.setFont(GfxRendererTarget::FONT_TITLE, titleFontId);
+    target.setFont(GfxRendererTarget::FONT_LABEL, smallFontId);
   }
 
   GfxRendererTarget target;

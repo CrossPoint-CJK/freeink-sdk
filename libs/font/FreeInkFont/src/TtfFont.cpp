@@ -1,6 +1,6 @@
-// FreeInkBook — stb_truetype-backed BookFont with arena-bounded caches.
+// FreeInkBook — stb_truetype-backed Font with arena-bounded caches.
 
-#include "render/TtfFont.h"
+#include "TtfFont.h"
 
 #include <string.h>
 
@@ -18,7 +18,7 @@
 #endif
 
 namespace freeink {
-namespace book {
+namespace font {
 
 namespace {
 
@@ -59,10 +59,11 @@ bool TtfFont::init(const uint8_t* data, uint32_t len, Arena& glyphArena) {
 }
 
 float TtfFont::scaleFor(uint16_t sizePx) const {
-  return stbtt_ScaleForPixelHeight(fontOf(fontInfo_), static_cast<float>(sizePx));
+  return emSizing_ ? stbtt_ScaleForMappingEmToPixels(fontOf(fontInfo_), static_cast<float>(sizePx))
+                   : stbtt_ScaleForPixelHeight(fontOf(fontInfo_), static_cast<float>(sizePx));
 }
 
-int32_t TtfFont::glyphIndexFor(uint32_t codepoint) {
+int32_t TtfFont::glyphIndexFor(uint32_t codepoint) const {
   const uint32_t slot = codepoint % kAdvanceSlots;
   if (advances_[slot].key != codepoint) {
     const int glyph = stbtt_FindGlyphIndex(fontOf(fontInfo_), static_cast<int>(codepoint));
@@ -75,8 +76,11 @@ int32_t TtfFont::glyphIndexFor(uint32_t codepoint) {
 }
 
 bool TtfFont::hasGlyph(uint32_t codepoint) const {
-  return ready_ &&
-         stbtt_FindGlyphIndex(fontOf(fontInfo_), static_cast<int>(codepoint)) != 0;
+  // Through the advance cache, not a bare stbtt_FindGlyphIndex: every glyph on a
+  // page hits this (FlashTtfFont::loadGlyph and covers() both call it), and an
+  // uncached cmap binary search per call was the single most repeated piece of
+  // work in a CJK page render.
+  return ready_ && glyphIndexFor(codepoint) != 0;
 }
 
 int16_t TtfFont::advance(uint32_t codepoint, uint16_t sizePx, uint8_t styleFlags) {
@@ -137,7 +141,9 @@ const GlyphBitmap* TtfFont::rasterize(uint32_t codepoint, uint16_t sizePx) {
   GlyphSlot& slot = glyphs_[(codepoint * 31 + sizePx) % kGlyphSlots];
   if (slot.key == key) return &slot.glyph;
 
-  const int glyph = stbtt_FindGlyphIndex(fontOf(fontInfo_), static_cast<int>(codepoint));
+  // Shares the advance cache with hasGlyph()/advance(), so the cmap lookup that
+  // hasGlyph() just performed for this codepoint is not repeated here.
+  const int glyph = glyphIndexFor(codepoint);
   if (glyph == 0) return nullptr;
   const float scale = scaleFor(sizePx);
 
@@ -160,9 +166,10 @@ const GlyphBitmap* TtfFont::rasterize(uint32_t codepoint, uint16_t sizePx) {
     stbtt_MakeGlyphBitmap(fontOf(fontInfo_), pixels, w, h, w, scale, scale, glyph);
   }
 
-  int adv = 0;
-  int lsb = 0;
-  stbtt_GetGlyphHMetrics(fontOf(fontInfo_), glyph, &adv, &lsb);
+  // glyphIndexFor() above already read hmtx for this codepoint and cached the
+  // unscaled advance. flushGlyphs() only clears glyphs_, so the advance slot is
+  // still the one just filled even if the arena recycled mid-rasterize.
+  const int32_t adv = advances_[codepoint % kAdvanceSlots].unscaledAdvance;
 
   slot.key = key;
   slot.glyph.pixels = pixels;
@@ -176,17 +183,17 @@ const GlyphBitmap* TtfFont::rasterize(uint32_t codepoint, uint16_t sizePx) {
 
 // --- FontChain -----------------------------------------------------------------
 
-bool FontChain::add(RenderFont* font, uint8_t styleFlags) {
+bool FontChain::add(RasterFont* font, uint8_t styleFlags) {
   if (font == nullptr || count_ >= 8) return false;
   entries_[count_++] = {font, static_cast<uint8_t>(styleFlags & (StyleBold | StyleItalic))};
   coverage_ |= entries_[count_ - 1].flags == 0 ? 0x04 : entries_[count_ - 1].flags;
   return true;
 }
 
-RenderFont* FontChain::fontFor(uint32_t codepoint, uint8_t styleFlags,
+RasterFont* FontChain::fontFor(uint32_t codepoint, uint8_t styleFlags,
                                uint8_t* faceFlagsOut) {
   const uint8_t want = styleFlags & (StyleBold | StyleItalic);
-  RenderFont* best = nullptr;
+  RasterFont* best = nullptr;
   uint8_t bestFlags = 0;
   int bestScore = -1;
   for (uint8_t i = 0; i < count_; ++i) {
@@ -212,7 +219,7 @@ RenderFont* FontChain::fontFor(uint32_t codepoint, uint8_t styleFlags,
 }
 
 int16_t FontChain::advance(uint32_t codepoint, uint16_t sizePx, uint8_t styleFlags) {
-  RenderFont* font = fontFor(codepoint, styleFlags);
+  RasterFont* font = fontFor(codepoint, styleFlags);
   return font != nullptr ? font->advance(codepoint, sizePx, styleFlags) : 0;
 }
 
@@ -225,8 +232,8 @@ int16_t FontChain::ascent(uint16_t sizePx) {
 }
 
 uint32_t FontChain::ligature(uint32_t left, uint32_t right, uint8_t styleFlags) {
-  RenderFont* a = fontFor(left, styleFlags);
-  RenderFont* b = fontFor(right, styleFlags);
+  RasterFont* a = fontFor(left, styleFlags);
+  RasterFont* b = fontFor(right, styleFlags);
   if (a == nullptr || a != b) return 0;
   const uint32_t lig = a->ligature(left, right, styleFlags);
   // The ligature glyph must come from the same face or widths disagree.
@@ -244,11 +251,11 @@ bool FontChain::covers(uint32_t codepoint) {
 
 int16_t FontChain::kerning(uint32_t left, uint32_t right, uint16_t sizePx,
                            uint8_t styleFlags) {
-  RenderFont* a = fontFor(left, styleFlags);
-  RenderFont* b = fontFor(right, styleFlags);
+  RasterFont* a = fontFor(left, styleFlags);
+  RasterFont* b = fontFor(right, styleFlags);
   if (a == nullptr || a != b) return 0;
   return a->kerning(left, right, sizePx, styleFlags);
 }
 
-}  // namespace book
+}  // namespace font
 }  // namespace freeink

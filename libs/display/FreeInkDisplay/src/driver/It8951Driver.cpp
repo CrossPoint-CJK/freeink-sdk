@@ -6,9 +6,12 @@
 // other classic-ESP32-only symbols, so other MCU builds skip it entirely.
 #if FREEINK_DRIVER_IT8951
 
+#include <driver/gpio.h>
+
 #include <cstring>
 
 #include "esp_heap_caps.h"
+#include "esp_system.h"
 
 namespace freeink {
 namespace {
@@ -61,8 +64,7 @@ const It8951Config& it8951DefaultConfig() {
       0,                    // vcomMv: 0 -> keep the panel's factory OTP VCOM
       2,                    // fullMode  = GC16 (ghost-clearing; Full/Half/wake/periodic)
       1,                    // fastMode  = DU   (2-level B/W, fast)
-      6,                    // grayMode  = DU4  (4-level DIRECT update: differential,
-                            //                   only changed pixels move -> no flash)
+      7,                    // grayMode  = DU4  (4-level differential direct update; mode 6 is A2)
       8,                    // ghostClearInterval: GC16 clear every 8 differential refreshes
       0x001236E0,           // imgBufFallbackAddr (typical M5Paper IT8951 buffer base)
   };
@@ -219,8 +221,11 @@ void It8951Driver::loadImageFull(const uint8_t* fb) {
   writeData(_fbW);  // w (image space)
   writeData(_fbH);  // h
 
-  const uint16_t rowOutBytes = _fbW / 2;  // 4bpp -> 2 px per byte
-  static uint8_t rowBuf[960 / 2];         // sized to the widest supported row (960 px)
+  static uint8_t rowBuf[960 / 2];  // sized to the widest supported row (960 px, M5Paper)
+  // Guard: clamp to the buffer so a wider injected geometry truncates the row
+  // instead of overrunning the static buffer (each src byte -> 4 output bytes).
+  const uint16_t maxXb = _fbWb <= sizeof(rowBuf) / 4 ? _fbWb : static_cast<uint16_t>(sizeof(rowBuf) / 4);
+  const uint16_t rowOutBytes = static_cast<uint16_t>(maxXb * 4);  // 4bpp -> 2 px per byte
 
   waitReady();
   _spi.beginTransaction(SPISettings(_cfg.spiHz, MSBFIRST, SPI_MODE0));
@@ -229,7 +234,7 @@ void It8951Driver::loadImageFull(const uint8_t* fb) {
   for (uint16_t y = 0; y < _fbH; y++) {
     const uint8_t* src = fb + static_cast<uint32_t>(y) * _fbWb;
     uint16_t o = 0;
-    for (uint16_t xb = 0; xb < _fbWb; xb++) {
+    for (uint16_t xb = 0; xb < maxXb; xb++) {
       const uint8_t b = src[xb];
       rowBuf[o++] = static_cast<uint8_t>(((b & 0x80) ? 0xF0 : 0x00) | ((b & 0x40) ? 0x0F : 0x00));
       rowBuf[o++] = static_cast<uint8_t>(((b & 0x20) ? 0xF0 : 0x00) | ((b & 0x10) ? 0x0F : 0x00));
@@ -262,8 +267,11 @@ void It8951Driver::loadImageGray(const uint8_t* base) {
   writeData(_fbH);  // h
 
   const bool haveGray = _gLsb && _gMsb;
-  const uint16_t rowOutBytes = _fbW / 2;
-  static uint8_t rowBuf[960 / 2];
+  static uint8_t rowBuf[960 / 2];  // sized to the widest supported row (960 px, M5Paper)
+  // Guard: clamp to the buffer so a wider injected geometry truncates the row
+  // instead of overrunning the static buffer (each src byte -> 4 output bytes).
+  const uint16_t maxXb = _fbWb <= sizeof(rowBuf) / 4 ? _fbWb : static_cast<uint16_t>(sizeof(rowBuf) / 4);
+  const uint16_t rowOutBytes = static_cast<uint16_t>(maxXb * 4);
 
   waitReady();
   _spi.beginTransaction(SPISettings(_cfg.spiHz, MSBFIRST, SPI_MODE0));
@@ -275,7 +283,7 @@ void It8951Driver::loadImageGray(const uint8_t* base) {
     const uint8_t* lrow = haveGray ? _gLsb + rowOff : nullptr;
     const uint8_t* mrow = haveGray ? _gMsb + rowOff : nullptr;
     uint16_t o = 0;
-    for (uint16_t xb = 0; xb < _fbWb; xb++) {
+    for (uint16_t xb = 0; xb < maxXb; xb++) {
       const uint8_t bb = brow[xb];
       const uint8_t lb = haveGray ? lrow[xb] : 0;
       const uint8_t mb = haveGray ? mrow[xb] : 0;
@@ -313,6 +321,11 @@ void It8951Driver::begin(EpdBus& bus) {
   }
   if (_busy >= 0) pinMode(_busy, INPUT);
   if (_pwrEn >= 0) {
+    // PowerManager::powerDownRailsForSleep() latches this rail LOW through deep
+    // sleep (the hold survives wake) and a held pad silently ignores writes.
+    // Release it first — this driver bypasses EpdBus, which does the same
+    // release for the other panels.
+    gpio_hold_dis(static_cast<gpio_num_t>(_pwrEn));
     pinMode(_pwrEn, OUTPUT);
     digitalWrite(_pwrEn, HIGH);  // enable the EPD power rail
     delay(100);
@@ -353,6 +366,22 @@ void It8951Driver::begin(EpdBus& bus) {
   // Clear to white with the INIT waveform (ignores buffer content).
   displayArea(0, 0, _panelW, _panelH, 0);
   waitDisplayReady();
+  if (esp_reset_reason() == ESP_RST_DEEPSLEEP) {
+    // Waking with the sleep cover on the glass: INIT alone leaves faint
+    // residue of dark art (most visible in dithered fields). Drive the pigment
+    // through an explicit white GC16 between two INIT passes to scrub it.
+    // Cold boots skip the cost. _base is scratch here; the first display()
+    // re-snapshots it before use.
+    if (_base) {
+      memset(_base, 0xFF, static_cast<size_t>(_fbWb) * _fbH);
+      loadImageFull(_base);
+      displayArea(0, 0, _panelW, _panelH, _cfg.fullMode);
+      waitDisplayReady();
+    }
+    displayArea(0, 0, _panelW, _panelH, 0);
+    waitDisplayReady();
+  }
+  _firstPaintPending = true;
 }
 
 void It8951Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
@@ -364,9 +393,10 @@ void It8951Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, 
   // otherwise it's a fast DU. DU/DU4 leave residue that accumulates across menu and
   // activity navigation; promoting to GC16 every ghostClearInterval refreshes wipes
   // it automatically, like the X3 driver, with no firmware involvement.
-  const bool clear = (mode != RefreshMode::Fast) || !_running ||
+  const bool clear = (mode != RefreshMode::Fast) || !_running || _firstPaintPending ||
                      (_cfg.ghostClearInterval != 0 && _partialsSinceClear >= _cfg.ghostClearInterval);
   const uint16_t dpyMode = clear ? _cfg.fullMode : _cfg.fastMode;
+  _firstPaintPending = false;
 
 #ifdef IT8951_PROBE_DEBUG
   if (Serial)
@@ -441,7 +471,8 @@ void It8951Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, con
   // DU4 is a differential update: only changed pixels (the AA glyph edges) move, so
   // a full-panel refresh refines the edges without a flash. On a page the B/W pass
   // already promoted to a GC16 clear, do the same here so ghosting clears fully.
-  const uint16_t gmode = _lastClear ? _cfg.fullMode : _cfg.grayMode;
+  const uint16_t gmode = (_lastClear || _firstPaintPending) ? _cfg.fullMode : _cfg.grayMode;
+  _firstPaintPending = false;
   displayArea(0, 0, _panelW, _panelH, gmode);
   waitDisplayReady();
   if (turnOff) {

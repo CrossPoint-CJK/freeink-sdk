@@ -302,26 +302,6 @@ void EpdBus::writeMirroredPlane(const uint8_t* plane, uint16_t height, uint16_t 
   }
 }
 
-void EpdBus::sendPlaneFlippedInverted(uint8_t ramCmd, const uint8_t* plane, uint16_t height,
-                                      uint16_t widthBytes) {
-  // Same single CS-low burst contract as sendPlaneFlipped(), complementing every byte on
-  // the way out (chunked, so no host-side inverted copy of the whole plane is built).
-  cmd(ramCmd);  // own CS pulse
-  beginTxn();   // single CS-low burst for the whole plane
-  uint8_t chunk[128];
-  for (int y = static_cast<int>(height) - 1; y >= 0; y--) {
-    const uint8_t* row = plane + static_cast<uint32_t>(y) * widthBytes;
-    for (uint16_t off = 0; off < widthBytes;) {
-      uint16_t n = static_cast<uint16_t>(widthBytes - off);
-      if (n > sizeof(chunk)) n = static_cast<uint16_t>(sizeof(chunk));
-      for (uint16_t i = 0; i < n; i++) chunk[i] = static_cast<uint8_t>(~row[off + i]);
-      rawWriteBytes(chunk, n);
-      off = static_cast<uint16_t>(off + n);
-    }
-  }
-  endTxn();
-}
-
 void EpdBus::sendPlaneFlipped(uint8_t ramCmd, const uint8_t* plane, uint16_t height, uint16_t widthBytes, bool invert) {
   cmd(ramCmd);  // own CS pulse
   beginTxn();   // single CS-low burst for the whole plane

@@ -9,20 +9,14 @@
 
 #include <Arduino.h>
 #include <SPI.h>
-#include <utility>
-#if defined(ARDUINO) && defined(CONFIG_PM_ENABLE) && CONFIG_PM_ENABLE
-#include <esp_pm.h>
-#endif
 
 namespace freeink {
 
 // BUSY line conventions differ by controller family.
 enum class BusyPolarity : uint8_t {
-  ActiveHigh,      // SSD1677 (X4 / Silkscreen): busy while HIGH
-  ActiveLow,       // ED2208 (M5 PaperColor): busy while LOW
-  X3TwoPhase,      // UC8253 (X3): wait for the LOW edge, then wait back to HIGH
-  UcIdleHigh,      // UC8179/UC8279 X4 Pro: delay one tick, then wait until BUSY_N is HIGH
-  ActiveLowReady,  // SSD2677 Sticky: settle briefly, then wait for idle HIGH (bounded)
+  ActiveHigh,  // SSD1677 (X4 / de-link): busy while HIGH
+  ActiveLow,   // ED2208 (M5 PaperColor): busy while LOW
+  X3TwoPhase,  // UC8253 (X3): wait for the LOW edge, then wait back to HIGH
 };
 
 struct EpdPins {
@@ -39,107 +33,9 @@ struct EpdPins {
 };
 
 class EpdBus {
- private:
-#if defined(ARDUINO) && defined(CONFIG_PM_ENABLE) && CONFIG_PM_ENABLE
-  // Holds APB at its maximum while SPI timing is configured or bytes are on the bus.
-  // Use for SPI.begin() and every SPI transaction so DFS cannot change the APB clock mid-operation.
-  esp_pm_lock_handle_t _spiApbLock = nullptr;
-
-  // Blocks automatic light sleep while panel rails, reset GPIO, or BUSY polling are active.
-  // Use around non-SPI panel control sequences that must not be paused by light sleep.
-  esp_pm_lock_handle_t _noLightSleepLock = nullptr;
-
-  template <esp_pm_lock_handle_t EpdBus::*Lock>
-  class PmLockGuard {
-   public:
-    PmLockGuard() = default;
-    explicit PmLockGuard(EpdBus& bus) : _bus(&bus) { acquire(); }
-    ~PmLockGuard() { release(); }
-
-    PmLockGuard(const PmLockGuard&) = delete;
-    PmLockGuard& operator=(const PmLockGuard&) = delete;
-    PmLockGuard(PmLockGuard&& other) noexcept : _bus(other._bus), _acquired(other._acquired) {
-      other._bus = nullptr;
-      other._acquired = false;
-    }
-    PmLockGuard& operator=(PmLockGuard&& other) noexcept {
-      if (this != &other) {
-        release();
-        _bus = other._bus;
-        _acquired = other._acquired;
-        other._bus = nullptr;
-        other._acquired = false;
-      }
-      return *this;
-    }
-
-    void acquire() {
-      if (_acquired || _bus == nullptr) {
-        return;
-      }
-      const esp_pm_lock_handle_t lock = _bus->*Lock;
-      _acquired = lock != nullptr && esp_pm_lock_acquire(lock) == ESP_OK;
-    }
-
-    void release() {
-      if (!_acquired || _bus == nullptr) {
-        return;
-      }
-      const esp_pm_lock_handle_t lock = _bus->*Lock;
-      if (lock != nullptr) {
-        esp_pm_lock_release(lock);
-      }
-      _acquired = false;
-    }
-
-   private:
-    EpdBus* _bus = nullptr;
-    bool _acquired = false;
-  };
-
-  using SpiApbLockGuard = PmLockGuard<&EpdBus::_spiApbLock>;
-  using NoLightSleepLockGuard = PmLockGuard<&EpdBus::_noLightSleepLock>;
-#else
-  class SpiApbLockGuard {
-   public:
-    SpiApbLockGuard() = default;
-    explicit SpiApbLockGuard(EpdBus&) {}
-    void release() {}
-  };
-
-  class NoLightSleepLockGuard {
-   public:
-    explicit NoLightSleepLockGuard(EpdBus&) {}
-  };
-#endif
-
  public:
-  class Transaction {
-   public:
-    Transaction() = default;
-    explicit Transaction(EpdBus& bus);
-    ~Transaction();
-
-    Transaction(const Transaction&) = delete;
-    Transaction& operator=(const Transaction&) = delete;
-    Transaction(Transaction&& other) noexcept;
-    Transaction& operator=(Transaction&& other) noexcept;
-
-    void end();
-    void cmd(uint8_t c);
-    void data(uint8_t d);
-    uint8_t transfer(uint8_t d);
-    void writeBytes(const uint8_t* d, uint16_t len);
-
-   private:
-    EpdBus* _bus = nullptr;
-    SpiApbLockGuard _pmLock;
-    bool _active = false;
-  };
-
   // coCs: a co-resident chip-select (e.g. the SD card sharing the SPI bus on
   // M5 PaperColor) that must be held de-asserted during panel transactions.
-  ~EpdBus();
   void begin(const EpdPins& pins, uint32_t spiHz, BusyPolarity busy, int8_t spiMiso = -1, int8_t coCs = -1);
 
   // Hardware reset pulse; extraSettleMs adds a post-reset settle (X3 needs 50 ms).
@@ -154,16 +50,16 @@ class EpdBus {
   void cmdData(uint8_t c, const uint8_t* d, uint16_t len);
   void cmdData2(uint8_t c, uint8_t d0, uint8_t d1);
 
-  // Scoped SPI/APB transaction that selects the panel and de-selects it on exit.
-  [[nodiscard]] Transaction beginTxn();
+  // Grouped transaction primitives (used by multi-step sequences, e.g. M5).
+  void beginTxn();
+  void endTxn();
+  void rawCmd(uint8_t c);                            // assumes a transaction is open
+  void rawData(uint8_t d);                           // assumes a transaction is open
+  void rawWriteBytes(const uint8_t* d, uint16_t len);  // bulk data, transaction open
 
   // Wait for a refresh/operation to finish using the configured (or given) polarity.
   void waitBusy(const char* tag = nullptr);
   void waitBusy(BusyPolarity p, const char* tag = nullptr);
-
-  // Active-low commands with a known runtime when the BUSY line never asserts.
-  enum class WaitResult : uint8_t { Complete, Missing, Stuck };
-  WaitResult waitActiveLow(const char* tag, uint16_t missingMs, uint16_t timeoutMs);
 
   // Like waitBusy(), but sleeps the calling task on a BUSY-edge interrupt and
   // wakes exactly on the completion edge instead of polling every 1 ms. For the
@@ -171,8 +67,9 @@ class EpdBus {
   // poll) before arming, so it is safe to call right after firing the refresh.
   void waitRefreshComplete(const char* tag = nullptr);
 
-  // Instantaneous BUSY-pin read for non-blocking refresh polling. The UC/X3
-  // active-low conventions both terminate HIGH, so LOW reports busy.
+  // Instantaneous BUSY-pin read for non-blocking refresh polling. X3's
+  // two-phase wait can't be captured in a single read; its terminal state is
+  // HIGH, so LOW reports busy (X3 drivers don't use the async path today).
   bool isBusy() const {
     const int level = digitalRead(_pins.busy);
     return _busy == BusyPolarity::ActiveHigh ? level == HIGH : level == LOW;
@@ -197,26 +94,19 @@ class EpdBus {
   // instead of polling, without the SDK knowing the wake mechanics.
   void setBusyWaitSliceHook(bool (*sliceHook)(int8_t busyPin, uint8_t busyLevel)) { _busyWaitSliceHook = sliceHook; }
 
+  // Stream `plane` bottom-to-top (gates are physically reversed), widthBytes per
+  // row, optionally bit-inverting. Replaces the per-driver mirror lambdas.
+  void writeMirroredPlane(const uint8_t* plane, uint16_t height, uint16_t widthBytes, bool invert);
+
   // Send `ramCmd` then `plane` Y-flipped (gate order, bottom row first) as ONE
   // CS-low data burst — required by UC8253 DTM writes which must not toggle CS
   // mid-stream. (cmd uses its own CS pulse, matching the OEM sequence.)
   void sendPlaneFlipped(uint8_t ramCmd, const uint8_t* plane, uint16_t height, uint16_t widthBytes,
                         bool invert = false);
 
-  // sendPlaneFlipped() with every byte complemented on the way out (chunked, no
-  // host-side inverted copy). Presents an "old" plane as the target's opposite
-  // so a differential waveform re-drives every pixel toward its target.
-  void sendPlaneFlippedInverted(uint8_t ramCmd, const uint8_t* plane, uint16_t height, uint16_t widthBytes);
-
   // Send `ramCmd` then fill an entire RAM plane with `fillByte` (height rows of
   // widthBytes), as one CS-low burst. No framebuffer touched.
   void fillPlane(uint8_t ramCmd, uint8_t fillByte, uint16_t height, uint16_t widthBytes);
-
-  // Sends command `c`, then reads `len` bytes back on the SDA (MOSI) line,
-  // bit-banged. UC81xx controllers answer read commands on SDA, so no MISO wire
-  // is needed. The SPI peripheral is stopped for the read and started again
-  // afterwards, so do not call this while another device is using the bus.
-  void readHalfDuplex(uint8_t c, uint8_t* out, uint8_t len);
 
   const EpdPins& pins() const { return _pins; }
   uint32_t spiHz() const { return _spiHz; }
@@ -238,15 +128,11 @@ class EpdBus {
     delay(fallbackDelayMs);
   }
 
-  void createPmLocks();
-  [[nodiscard]] Transaction transaction();
-
   EpdPins _pins{-1, -1, -1, -1, -1, -1};
   SPISettings _spi;
   BusyPolarity _busy = BusyPolarity::ActiveHigh;
-  uint32_t _spiHz = 20000000;
+  uint32_t _spiHz = 40000000;
   int8_t _coCs = -1;
-  int8_t _spiMiso = -1;
 };
 
 }  // namespace freeink
